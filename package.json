@@ -3,7 +3,7 @@
   "displayName": "Java Graph",
   "description": "Explore Java class and interface relationships as UML diagrams.",
   "version": "1.0.0",
-  "publisher": "javagraph",
+  "publisher": "houssam-ouatmani",
   "license": "MIT",
   "icon": "images/icon.png",
   "repository": {
