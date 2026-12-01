@@ -1,0 +1,1227 @@
+import { randomBytes } from "node:crypto";
+import { basename } from "node:path";
+import * as vscode from "vscode";
+import { graphlib, layout } from "@dagrejs/dagre";
+import type { Edge as DagreEdge, Graph as DagreGraph } from "@dagrejs/graphlib";
+import {
+  aggregateRelationships,
+  analyzeJavaSources,
+  filterJavaModel,
+  focusJavaModel,
+  toMermaidDiagram,
+  type AggregatedRelationship,
+  type DiagramFilterOptions,
+  type JavaModel,
+  type JavaType,
+} from "./javaModel.js";
+
+const excludedFiles = "**/{.git,node_modules,target,build,out,bin}/**";
+const cardWidth = 320;
+const maxVisibleFields = 7;
+const layoutDirections = ["BT", "LR", "TB", "RL"] as const;
+type LayoutDirection = typeof layoutDirections[number];
+
+interface DiagramScope {
+  key: string;
+  title: string;
+  scopeLabel: string;
+  focusPath?: string;
+  getUris: () => PromiseLike<vscode.Uri[]>;
+}
+
+const activePanels = new Map<string, { panel: vscode.WebviewPanel; refresh: () => Promise<void> }>();
+
+type NodeData =
+  | { kind: "type"; type: JavaType; width: number; height: number; x?: number; y?: number }
+  | { kind: "cluster"; label: string; clusterLabelPos?: string; width?: number; height?: number; x?: number; y?: number };
+
+type DiagramGraph = DagreGraph<
+  {
+    width?: number;
+    height?: number;
+    rankdir: string;
+    nodesep: number;
+    ranksep: number;
+    edgesep: number;
+    marginx: number;
+    marginy: number;
+    acyclicer?: string;
+  },
+  NodeData,
+  { kind: AggregatedRelationship["kind"]; labels: string[]; points?: Array<{ x: number; y: number }> }
+>;
+
+export function activate(context: vscode.ExtensionContext): void {
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  context.subscriptions.push(
+    vscode.commands.registerCommand("javaGraph.showDiagram", showProjectDiagram),
+    vscode.commands.registerCommand("javaGraph.showFileDiagram", showFileDiagram),
+    vscode.workspace.onDidSaveTextDocument(document => {
+      if (!document.fileName.toLowerCase().endsWith(".java") || activePanels.size === 0) {
+        return;
+      }
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+      }
+      saveTimer = setTimeout(() => {
+        for (const entry of activePanels.values()) {
+          void entry.refresh();
+        }
+      }, 350);
+    }),
+  );
+}
+
+export function deactivate(): void {
+  activePanels.clear();
+}
+
+async function showProjectDiagram(resource?: vscode.Uri): Promise<void> {
+  if (resource) {
+    const stat = await vscode.workspace.fs.stat(resource).then(undefined, () => undefined);
+    if (stat && (stat.type & vscode.FileType.Directory) !== 0) {
+      const folderName = basename(resource.fsPath) || resource.fsPath;
+      await showDiagram({
+        key: `folder:${resource.fsPath}`,
+        title: `Java Graph — ${folderName}`,
+        scopeLabel: folderName,
+        getUris: () => vscode.workspace.findFiles(
+          new vscode.RelativePattern(resource, "**/*.java"),
+          excludedFiles,
+        ),
+      });
+      return;
+    }
+  }
+
+  if (!vscode.workspace.workspaceFolders?.length) {
+    void vscode.window.showErrorMessage("Java Graph requires an open workspace.");
+    return;
+  }
+
+  await showDiagram({
+    key: "workspace",
+    title: "Java Graph — Workspace",
+    scopeLabel: "Workspace",
+    getUris: () => vscode.workspace.findFiles("**/*.java", excludedFiles),
+  });
+}
+
+async function showFileDiagram(resource?: vscode.Uri): Promise<void> {
+  const uri = resource ?? vscode.window.activeTextEditor?.document.uri;
+  if (!uri || !uri.fsPath.toLowerCase().endsWith(".java")) {
+    void vscode.window.showErrorMessage("Open or select a Java source file to show its diagram.");
+    return;
+  }
+
+  const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
+  const fileName = basename(uri.fsPath);
+  await showDiagram({
+    key: `file:${uri.fsPath}`,
+    title: `Java Graph — ${fileName}`,
+    scopeLabel: fileName,
+    focusPath: uri.fsPath,
+    getUris: () => workspaceFolder
+      ? vscode.workspace.findFiles(
+        new vscode.RelativePattern(workspaceFolder, "**/*.java"),
+        excludedFiles,
+      )
+      : Promise.resolve([uri]),
+  });
+}
+
+async function loadModelForScope(
+  scope: DiagramScope,
+): Promise<{ model: JavaModel; skippedFiles: number } | undefined> {
+  const uris = await scope.getUris();
+  if (uris.length === 0) {
+    void vscode.window.showWarningMessage("Java Graph did not find any Java source files in this scope.");
+    return undefined;
+  }
+
+  const decoder = new TextDecoder("utf-8");
+  const activeDocument = vscode.window.activeTextEditor?.document;
+  const readResults: Array<
+    { uri: vscode.Uri; content: string } | { uri: vscode.Uri; error: unknown }
+  > = await Promise.all(uris.map(async uri => {
+    try {
+      return {
+        uri,
+        content: activeDocument?.uri.toString() === uri.toString()
+          ? activeDocument.getText()
+          : decoder.decode(await vscode.workspace.fs.readFile(uri)),
+      };
+    } catch (error) {
+      console.error(`[Java Graph] Could not read ${uri.fsPath}.`, error);
+      return { uri, error };
+    }
+  }));
+  const sources = readResults.flatMap(result => {
+    if ("error" in result) {
+      return [];
+    }
+    return [{ path: result.uri.fsPath, content: result.content }];
+  });
+  const unreadableFiles = readResults.length - sources.length;
+  if (sources.length === 0) {
+    void vscode.window.showErrorMessage(`Java Graph could not read any of the ${uris.length} Java source files.`);
+    return undefined;
+  }
+
+  const fullModel = analyzeJavaSources(sources);
+  const model = scope.focusPath
+    ? focusJavaModel(fullModel, scope.focusPath)
+    : fullModel;
+  const skippedFiles = fullModel.failedFiles.length + unreadableFiles;
+
+  if (model.types.length === 0) {
+    void vscode.window.showErrorMessage(
+      fullModel.parsedFiles === 0
+        ? `Java Graph could not parse any of the ${uris.length} Java files.`
+        : scope.focusPath
+          ? `Java Graph found no class or interface declarations in ${basename(scope.focusPath)}.`
+          : "Java Graph did not find any class or interface declarations in the readable Java files.",
+    );
+    return undefined;
+  }
+
+  return { model, skippedFiles };
+}
+
+async function showDiagram(scope: DiagramScope): Promise<void> {
+  const existing = activePanels.get(scope.key);
+  if (existing) {
+    existing.panel.reveal(vscode.ViewColumn.Active);
+    await existing.refresh();
+    return;
+  }
+
+  await vscode.window.withProgress(
+    {
+      location: vscode.ProgressLocation.Notification,
+      title: "Java Graph: analyzing Java sources",
+      cancellable: false,
+    },
+    async () => {
+      const loaded = await loadModelForScope(scope);
+      if (!loaded) {
+        return;
+      }
+
+      let { model, skippedFiles } = loaded;
+      if (skippedFiles > 0) {
+        void vscode.window.showWarningMessage(
+          `Java Graph skipped ${skippedFiles} Java file(s) that could not be read or parsed.`,
+        );
+      }
+
+      let allPackages = [...new Set(model.types.map(type => type.packageName).filter(Boolean))].sort();
+      const options: DiagramFilterOptions = {
+        showAssociations: true,
+        showDependencies: Boolean(scope.focusPath),
+        hideIsolated: false,
+        selectedPackage: "",
+        groupByPackage: allPackages.length >= 2,
+      };
+      let direction: LayoutDirection = "BT";
+
+      const panel = vscode.window.createWebviewPanel(
+        "javaGraph.diagram",
+        scope.title,
+        vscode.ViewColumn.Active,
+        {
+          enableScripts: true,
+          localResourceRoots: [],
+        },
+      );
+
+      const render = (): void => {
+        const filtered = filterJavaModel(model, options);
+        const aggregated = aggregateRelationships(filtered.relationships);
+        panel.webview.html = renderDiagramHtml(
+          filtered.types,
+          aggregated,
+          allPackages,
+          options,
+          skippedFiles,
+          scope.scopeLabel,
+          direction,
+        );
+      };
+
+      const refresh = async (): Promise<void> => {
+        const reloaded = await loadModelForScope(scope);
+        if (!reloaded) {
+          return;
+        }
+        model = reloaded.model;
+        skippedFiles = reloaded.skippedFiles;
+        allPackages = [...new Set(model.types.map(type => type.packageName).filter(Boolean))].sort();
+        if (options.selectedPackage && !allPackages.includes(options.selectedPackage)) {
+          options.selectedPackage = "";
+        }
+        render();
+      };
+
+      activePanels.set(scope.key, { panel, refresh });
+
+      const messageListener = panel.webview.onDidReceiveMessage(async (message: unknown) => {
+        if (isRelayoutMessage(message)) {
+          direction = nextLayoutDirection(direction);
+          render();
+          return;
+        }
+        if (isRefreshMessage(message)) {
+          await refresh();
+          return;
+        }
+        if (isCopyMermaidMessage(message)) {
+          const filtered = filterJavaModel(model, options);
+          const aggregated = aggregateRelationships(filtered.relationships);
+          await vscode.env.clipboard.writeText(toMermaidDiagram(filtered.types, aggregated));
+          void vscode.window.showInformationMessage("Java Graph: Mermaid diagram copied to clipboard.");
+          return;
+        }
+        if (isExportSvgMessage(message)) {
+          await exportSvgFile(message.svg, scope.scopeLabel);
+          return;
+        }
+        if (isSetOptionsMessage(message)) {
+          if (typeof message.showAssociations === "boolean") {
+            options.showAssociations = message.showAssociations;
+          }
+          if (typeof message.showDependencies === "boolean") {
+            options.showDependencies = message.showDependencies;
+          }
+          if (typeof message.hideIsolated === "boolean") {
+            options.hideIsolated = message.hideIsolated;
+          }
+          if (typeof message.groupByPackage === "boolean") {
+            options.groupByPackage = message.groupByPackage;
+          }
+          if (typeof message.selectedPackage === "string") {
+            options.selectedPackage = allPackages.includes(message.selectedPackage) ? message.selectedPackage : "";
+          }
+          render();
+          return;
+        }
+        if (isOpenFileMessage(message)) {
+          await openTypeSource(message.sourcePath, message.typeName);
+        }
+      });
+
+      panel.onDidDispose(() => {
+        messageListener.dispose();
+        activePanels.delete(scope.key);
+      });
+
+      render();
+    },
+  );
+}
+
+async function exportSvgFile(svgMarkup: string, scopeLabel: string): Promise<void> {
+  const defaultName = `${scopeLabel.replace(/[^a-zA-Z0-9._-]/g, "_")}.svg`;
+  const targetUri = await vscode.window.showSaveDialog({
+    defaultUri: vscode.Uri.file(defaultName),
+    filters: { "SVG Image": ["svg"] },
+  });
+  if (!targetUri) {
+    return;
+  }
+  await vscode.workspace.fs.writeFile(targetUri, new TextEncoder().encode(svgMarkup));
+  void vscode.window.showInformationMessage(`Java Graph: exported ${basename(targetUri.fsPath)}.`);
+}
+
+async function openTypeSource(sourcePath: string, typeName?: string): Promise<void> {
+  try {
+    const uri = vscode.Uri.file(sourcePath);
+    const document = await vscode.workspace.openTextDocument(uri);
+    const editor = await vscode.window.showTextDocument(document, {
+      viewColumn: vscode.ViewColumn.One,
+      preserveFocus: false,
+    });
+    const simpleName = typeName?.split(".").at(-1);
+    if (simpleName) {
+      const escaped = simpleName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const match = new RegExp(`\\b(?:class|interface|enum|record|@interface)\\s+${escaped}\\b`).exec(document.getText());
+      if (match) {
+        const position = document.positionAt(match.index);
+        editor.selection = new vscode.Selection(position, position);
+        editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenter);
+      }
+    }
+  } catch (error) {
+    console.error(`[Java Graph] Could not open ${sourcePath}.`, error);
+    void vscode.window.showErrorMessage(`Java Graph could not open "${sourcePath}".`);
+  }
+}
+
+function renderDiagramHtml(
+  types: JavaType[],
+  relationships: AggregatedRelationship[],
+  allPackages: string[],
+  options: DiagramFilterOptions,
+  failedFiles: number,
+  scopeLabel: string,
+  direction: LayoutDirection,
+): string {
+  const graph: DiagramGraph = new graphlib.Graph({ directed: true, multigraph: true, compound: true });
+  graph.setGraph({
+    rankdir: direction,
+    nodesep: 56,
+    ranksep: 104,
+    edgesep: 28,
+    marginx: 48,
+    marginy: 48,
+    acyclicer: "greedy",
+  });
+  graph.setDefaultEdgeLabel(() => ({ kind: "association", labels: [] }));
+
+  const visiblePackages = [...new Set(types.map(type => type.packageName).filter(Boolean))];
+  const useClusters = options.groupByPackage && visiblePackages.length >= 2;
+  if (useClusters) {
+    for (const pkg of visiblePackages) {
+      graph.setNode(`pkg:${pkg}`, { kind: "cluster", label: pkg, clusterLabelPos: "top" });
+    }
+  }
+
+  for (const type of types) {
+    const shownFields = Math.min(type.fields.length, maxVisibleFields);
+    const height = 72 + shownFields * 24 + (type.fields.length > maxVisibleFields ? 24 : 0);
+    graph.setNode(type.id, { kind: "type", type, width: cardWidth, height });
+    if (useClusters && type.packageName) {
+      graph.setParent(type.id, `pkg:${type.packageName}`);
+    }
+  }
+
+  for (const [index, relationship] of relationships.entries()) {
+    graph.setEdge(
+      relationship.source,
+      relationship.target,
+      { kind: relationship.kind, labels: relationship.labels },
+      `${relationship.kind}-${index}`,
+    );
+  }
+
+  if (types.length > 0) {
+    layout(graph);
+  }
+
+  const dimensions = graph.graph();
+  const width = Math.max(600, Math.ceil(dimensions.width ?? 1000));
+  const height = Math.max(400, Math.ceil(dimensions.height ?? 700));
+
+  const clusters = useClusters
+    ? visiblePackages.map(pkg => {
+      const node = graph.node(`pkg:${pkg}`);
+      if (!node || node.x === undefined || node.y === undefined || !node.width || !node.height) {
+        return "";
+      }
+      const x = node.x - node.width / 2;
+      const y = node.y - node.height / 2;
+      return `<g class="cluster"><rect x="${x}" y="${y}" width="${node.width}" height="${node.height}" rx="10"/><text x="${x + 12}" y="${y + 20}">${escapeHtml(pkg)}</text></g>`;
+    }).join("")
+    : "";
+
+  const edges = graph.edges().map((edge: DagreEdge) => {
+    const relation = graph.edge(edge);
+    const points = relation.points ?? [];
+    if (points.length < 2) {
+      return "";
+    }
+    const path = buildSmoothPath(points);
+    const middle = points[Math.floor(points.length / 2)];
+    const label = formatEdgeLabel(relation.kind, relation.labels);
+    const tooltip = relation.labels.length > 0
+      ? `${relation.kind}: ${relation.labels.join(", ")}`
+      : relation.kind;
+    return `<g class="edge ${escapeHtml(relation.kind)}" data-source="${escapeHtml(edge.v)}" data-target="${escapeHtml(edge.w)}"><path d="${path}" marker-end="url(#${relation.kind}-arrow)"/><text x="${middle.x}" y="${middle.y - 7}">${escapeHtml(label)}</text><title>${escapeHtml(tooltip)}</title></g>`;
+  }).join("");
+
+  const nodes = types.map(type => {
+    const node = graph.node(type.id);
+    if (!node || node.kind !== "type" || node.x === undefined || node.y === undefined) {
+      throw new Error(`Java Graph layout did not position "${type.id}".`);
+    }
+    const x = node.x - node.width / 2;
+    const y = node.y - node.height / 2;
+    const fields = type.fields.slice(0, maxVisibleFields);
+    const fieldRows = fields.map((field, index) => renderFieldRow(field, index)).join("");
+    const extraFields = type.fields.length > maxVisibleFields
+      ? `<text class="field more-fields" x="14" y="${73 + maxVisibleFields * 24}">... ${type.fields.length - maxVisibleFields} more</text>`
+      : "";
+    return `<g class="node ${type.kind}" data-id="${escapeHtml(type.id)}" data-name="${escapeHtml(type.name)}" data-source-path="${escapeHtml(type.sourcePath)}" data-x="${node.x}" data-y="${node.y}" data-w="${node.width}" data-h="${node.height}" transform="translate(${x},${y})"><rect width="${node.width}" height="${node.height}" rx="7"/><text class="stereotype" x="14" y="21">«${type.kind}»</text><text class="type-name" x="14" y="47">${escapeHtml(shorten(type.name, 38))}</text><line x1="0" y1="58" x2="${node.width}" y2="58"/>${fieldRows}${extraFields}<title>${escapeHtml(type.qualifiedName)} (double-click to open)</title></g>`;
+  }).join("");
+
+  const emptyState = types.length === 0
+    ? `<text class="empty-state" x="${width / 2}" y="${height / 2}" text-anchor="middle">No types match the current filters.</text>`
+    : "";
+
+  const searchData = JSON.stringify(
+    types.map(type => ({ id: type.id, name: type.name, kind: type.kind, pkg: type.packageName })),
+  ).replace(/</g, "\\u003c");
+
+  const packageItems = [
+    `<button type="button" class="dropdown-item${options.selectedPackage === "" ? " is-active" : ""}" role="option" data-pkg="">All packages (${allPackages.length})</button>`,
+    ...allPackages.map(pkg =>
+      `<button type="button" class="dropdown-item${options.selectedPackage === pkg ? " is-active" : ""}" role="option" data-pkg="${escapeHtml(pkg)}">${escapeHtml(pkg)}</button>`,
+    ),
+  ].join("");
+
+  const activePackageLabel = options.selectedPackage || `All packages (${allPackages.length})`;
+
+  const packageControls = allPackages.length >= 2
+    ? `<div class="dropdown-wrap" id="package-dropdown">
+         <button type="button" class="dropdown-trigger" id="package-trigger" aria-haspopup="listbox" aria-expanded="false" title="Filter by package">
+           <span class="dropdown-label">${escapeHtml(activePackageLabel)}</span>
+           <svg class="select-chevron" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+         </button>
+         <div class="dropdown-menu" id="package-menu" role="listbox" hidden>${packageItems}</div>
+       </div>
+       <label class="toggle" title="Group classes by package"><input type="checkbox" id="toggle-clusters"${options.groupByPackage ? " checked" : ""}><span class="toggle-dot" aria-hidden="true"></span><span>Packages</span></label>`
+    : "";
+
+  const nonce = randomBytes(16).toString("base64");
+  const warning = failedFiles
+    ? `<p class="warning">${failedFiles} Java file(s) could not be read or parsed and were skipped.</p>`
+    : "";
+  const csp = `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';`;
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="${csp}">
+  <title>Java Graph</title>
+  <style nonce="${nonce}">
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; height: 100vh; display: flex; flex-direction: column; overflow: hidden; color: var(--vscode-foreground); background: var(--vscode-editor-background); font: 13px var(--vscode-font-family); }
+    header { position: relative; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 8px 14px; border-bottom: 1px solid var(--vscode-panel-border); background: var(--vscode-editorWidget-background, var(--vscode-editor-background)); }
+    .brand { display: flex; align-items: center; gap: 8px; margin-right: 4px; }
+    h1 { margin: 0; font-size: 13px; font-weight: 600; letter-spacing: 0.01em; }
+    .scope-badge { padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 500; color: var(--vscode-badge-foreground, var(--vscode-foreground)); background: var(--vscode-badge-background, rgba(127, 127, 127, 0.16)); border: 1px solid var(--vscode-panel-border); }
+    .summary { color: var(--vscode-descriptionForeground); font-size: 11.5px; }
+    .legend { margin-left: auto; color: var(--vscode-descriptionForeground); font-size: 11px; text-align: right; line-height: 1.35; opacity: 0.85; }
+    .warning { margin: 0; padding: 6px 14px; font-size: 12px; color: var(--vscode-editorWarning-foreground); border-bottom: 1px solid var(--vscode-panel-border); }
+    .toolbar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .divider { width: 1px; height: 18px; background: var(--vscode-panel-border); margin: 0 2px; }
+    .search-wrap { position: relative; display: flex; align-items: center; }
+    .search-icon { position: absolute; left: 8px; pointer-events: none; color: var(--vscode-descriptionForeground); }
+    input[type="search"] { height: 28px; width: 185px; padding: 0 8px 0 26px; color: var(--vscode-input-foreground); background: var(--vscode-input-background, var(--vscode-editor-background)); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 6px; font: inherit; font-size: 12px; transition: border-color 0.12s ease; }
+    input[type="search"]:hover { border-color: var(--vscode-focusBorder); }
+    .dropdown-wrap { position: relative; display: inline-flex; align-items: center; }
+    .dropdown-trigger { max-width: 205px; padding-right: 26px !important; position: relative; }
+    .dropdown-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .select-chevron { position: absolute; right: 8px; pointer-events: none; color: var(--vscode-descriptionForeground); }
+    .dropdown-menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 10; min-width: 220px; max-width: 320px; max-height: 280px; overflow-y: auto; display: grid; gap: 1px; padding: 4px; border-radius: 6px; background: var(--vscode-menu-background, var(--vscode-editorWidget-background)); border: 1px solid var(--vscode-menu-border, var(--vscode-panel-border)); box-shadow: 0 6px 18px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.35)); }
+    .dropdown-menu[hidden] { display: none; }
+    .dropdown-item { width: 100%; height: auto !important; min-height: 26px; display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; padding: 4px 8px !important; color: var(--vscode-menu-foreground, var(--vscode-foreground)) !important; background: transparent !important; border: 0 !important; border-radius: 4px !important; cursor: pointer; font: inherit; font-size: 12px; }
+    .dropdown-item:hover, .dropdown-item.is-focused { color: var(--vscode-menu-selectionForeground, var(--vscode-foreground)) !important; background: var(--vscode-menu-selectionBackground, var(--vscode-list-hoverBackground)) !important; }
+    .dropdown-item.is-active::after { content: "✓"; font-size: 11px; color: var(--vscode-focusBorder); flex-shrink: 0; }
+    .dropdown-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .dropdown-item-meta { font-size: 10.5px; color: var(--vscode-descriptionForeground); flex-shrink: 0; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .dropdown-empty { padding: 6px 8px; font-size: 11.5px; color: var(--vscode-descriptionForeground); }
+    .toggle { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 6px; font-size: 12px; cursor: pointer; user-select: none; color: var(--vscode-descriptionForeground); background: var(--vscode-editor-background); border: 1px solid var(--vscode-panel-border); transition: all 0.12s ease; }
+    .toggle:hover { color: var(--vscode-foreground); border-color: var(--vscode-focusBorder); }
+    .toggle input { position: absolute; opacity: 0; width: 0; height: 0; margin: 0; }
+    .toggle-dot { width: 8px; height: 8px; border-radius: 999px; border: 1.5px solid var(--vscode-descriptionForeground); background: transparent; transition: all 0.12s ease; flex-shrink: 0; }
+    .toggle:has(input:checked) { color: var(--vscode-foreground); border-color: var(--vscode-focusBorder); background: color-mix(in srgb, var(--vscode-focusBorder) 14%, var(--vscode-editor-background)); }
+    .toggle:has(input:checked) .toggle-dot { border-color: var(--vscode-focusBorder); background: var(--vscode-focusBorder); box-shadow: 0 0 0 2px color-mix(in srgb, var(--vscode-focusBorder) 22%, transparent); }
+    .toggle:has(input:focus-visible) { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
+    header button { height: 28px; display: inline-flex; align-items: center; gap: 5px; padding: 0 10px; color: var(--vscode-foreground); background: var(--vscode-editor-background); border: 1px solid var(--vscode-panel-border); border-radius: 6px; cursor: pointer; font: inherit; font-size: 12px; transition: all 0.12s ease; }
+    header button:hover { background: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground)); border-color: var(--vscode-focusBorder); }
+    header button:active { transform: translateY(0.5px); }
+    .btn-group { display: inline-flex; align-items: center; }
+    .btn-group button { border-radius: 0; margin-left: -1px; }
+    .btn-group button:first-child { margin-left: 0; border-top-left-radius: 6px; border-bottom-left-radius: 6px; }
+    .btn-group button:last-child { border-top-right-radius: 6px; border-bottom-right-radius: 6px; }
+    .btn-group button:hover { z-index: 1; }
+    header button:focus-visible, input:focus-visible, select:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
+    .canvas { flex: 1; position: relative; overflow: hidden; }
+    svg#diagram { display: block; width: 100%; height: 100%; user-select: none; }
+    .context-menu { position: fixed; z-index: 3; display: grid; min-width: 160px; padding: 4px; border-radius: 6px; background: var(--vscode-menu-background); border: 1px solid var(--vscode-menu-border, var(--vscode-panel-border)); box-shadow: 0 6px 18px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.35)); }
+    .context-menu[hidden] { display: none; }
+    .context-menu button { text-align: left; padding: 6px 10px; color: var(--vscode-menu-foreground); background: transparent; border: 0; border-radius: 4px; cursor: pointer; font: inherit; font-size: 12px; }
+    .context-menu button:hover { color: var(--vscode-menu-selectionForeground, var(--vscode-menu-foreground)); background: var(--vscode-menu-selectionBackground); }
+    #diagram { cursor: grab; }
+    #diagram.panning { cursor: grabbing; }
+    .cluster rect { fill: var(--vscode-sideBar-background, rgba(127, 127, 127, 0.06)); stroke: var(--vscode-panel-border); stroke-width: 1; stroke-dasharray: 4 3; }
+    .cluster text { fill: var(--vscode-symbolIcon-namespaceForeground, var(--vscode-symbolIcon-packageForeground, var(--vscode-descriptionForeground))); font-size: 11px; font-weight: 600; font-family: var(--vscode-editor-font-family); }
+    .node { cursor: pointer; transition: opacity 0.12s ease; }
+    .node rect { fill: var(--vscode-editorWidget-background); stroke: var(--vscode-panel-border); stroke-width: 1.5; transition: stroke 0.12s ease, stroke-width 0.12s ease; }
+    .node.annotation rect { stroke-dasharray: 4 2; }
+    .node.is-highlighted rect { stroke: var(--vscode-charts-orange, #e8912d); stroke-width: 2; }
+    .node.is-selected rect { stroke: var(--vscode-charts-orange, #f59e0b); stroke-width: 2.5; }
+    .node text { fill: var(--vscode-foreground); font-family: var(--vscode-editor-font-family); }
+    .node .stereotype { fill: var(--vscode-symbolIcon-keywordForeground, var(--vscode-descriptionForeground)); font-size: 11px; }
+    .node .type-name { font-size: 14px; font-weight: 600; }
+    .node.class .type-name { fill: var(--vscode-symbolIcon-classForeground, var(--vscode-foreground)); }
+    .node.interface .type-name { fill: var(--vscode-symbolIcon-interfaceForeground, var(--vscode-textLink-foreground)); }
+    .node.enum .type-name { fill: var(--vscode-symbolIcon-enumeratorForeground, var(--vscode-foreground)); }
+    .node.record .type-name { fill: var(--vscode-symbolIcon-structForeground, var(--vscode-foreground)); }
+    .node.annotation .type-name { fill: var(--vscode-symbolIcon-keywordForeground, var(--vscode-foreground)); }
+    .node .field { font-size: 11px; }
+    .node .field .vis { fill: var(--vscode-symbolIcon-operatorForeground, var(--vscode-descriptionForeground)); }
+    .node .field .field-name { fill: var(--vscode-symbolIcon-fieldForeground, var(--vscode-symbolIcon-variableForeground, var(--vscode-foreground))); }
+    .node .field .field-sep { fill: var(--vscode-descriptionForeground); }
+    .node .field .field-type { fill: var(--vscode-symbolIcon-typeParameterForeground, var(--vscode-symbolIcon-classForeground, var(--vscode-textLink-foreground))); }
+    .node .field .field-primitive { fill: var(--vscode-symbolIcon-keywordForeground, var(--vscode-textLink-foreground)); }
+    .node .more-fields { fill: var(--vscode-descriptionForeground); }
+    .node line { stroke: var(--vscode-panel-border); }
+    .edge { transition: opacity 0.12s ease; }
+    .edge path { fill: none; stroke: var(--vscode-descriptionForeground); stroke-width: 1.5; transition: stroke 0.12s ease, stroke-width 0.12s ease; }
+    .edge.implements path { stroke-dasharray: 6 4; }
+    .edge.dependency path { stroke-dasharray: 3 3; opacity: 0.8; }
+    .edge text { fill: var(--vscode-descriptionForeground); font-size: 10px; text-anchor: middle; paint-order: stroke; stroke: var(--vscode-editor-background); stroke-width: 4px; stroke-linejoin: round; }
+    .edge.is-highlighted path { stroke: var(--vscode-charts-blue, #3b82f6); stroke-width: 2.2; opacity: 1; }
+    .edge.is-highlighted.extends path { marker-end: url(#extends-arrow-active); }
+    .edge.is-highlighted.implements path { marker-end: url(#implements-arrow-active); }
+    .edge.is-highlighted.association path { marker-end: url(#association-arrow-active); }
+    .edge.is-highlighted.dependency path { marker-end: url(#dependency-arrow-active); }
+    .edge.is-highlighted text { fill: var(--vscode-charts-blue, #3b82f6); font-weight: 600; }
+    svg.has-selection .node:not(.is-highlighted) { opacity: 0.18; }
+    svg.has-selection .edge:not(.is-highlighted) { opacity: 0.1; }
+    svg.has-selection .cluster { opacity: 0.45; }
+    .empty-state { fill: var(--vscode-descriptionForeground); font-size: 14px; }
+    @media (max-width: 900px) { .legend { margin-left: 0; text-align: left; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Java Graph</h1>
+      <span class="scope-badge">${escapeHtml(scopeLabel)}</span>
+      <span class="summary">${types.length} types · ${relationships.length} edges${failedFiles ? ` · ${failedFiles} skipped` : ""}</span>
+    </div>
+    <span class="divider" aria-hidden="true"></span>
+    <div class="toolbar-group">
+      <div class="dropdown-wrap" id="search-dropdown">
+        <div class="search-wrap">
+          <svg class="search-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="6.5" cy="6.5" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10 10l3.5 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          <input type="search" id="search" placeholder="Find type..." autocomplete="off" aria-label="Find type" aria-expanded="false">
+        </div>
+        <div class="dropdown-menu" id="search-results" role="listbox" hidden></div>
+      </div>
+      <label class="toggle" title="Show field associations"><input type="checkbox" id="toggle-associations"${options.showAssociations ? " checked" : ""}><span class="toggle-dot" aria-hidden="true"></span><span>Associations</span></label>
+      <label class="toggle" title="Show constructor/method dependencies"><input type="checkbox" id="toggle-dependencies"${options.showDependencies ? " checked" : ""}><span class="toggle-dot" aria-hidden="true"></span><span>Dependencies</span></label>
+      <label class="toggle" title="Hide types with no visible relationships"><input type="checkbox" id="toggle-isolated"${options.hideIsolated ? " checked" : ""}><span class="toggle-dot" aria-hidden="true"></span><span>Hide isolated</span></label>
+      ${packageControls}
+    </div>
+    <span class="divider" aria-hidden="true"></span>
+    <div class="toolbar-group">
+      <button id="refresh" aria-label="Refresh diagram" title="Re-scan Java files">Refresh</button>
+      <button id="relayout" aria-label="Re-layout diagram" title="Cycle layout direction">Layout: ${direction}</button>
+      <div class="btn-group">
+        <button id="zoom-out" aria-label="Zoom out">−</button>
+        <button id="fit" aria-label="Fit diagram">Fit</button>
+        <button id="zoom-in" aria-label="Zoom in">+</button>
+      </div>
+      <div class="btn-group">
+        <button id="copy-mermaid" aria-label="Copy Mermaid" title="Copy diagram as Mermaid classDiagram">Mermaid</button>
+        <button id="export-svg" aria-label="Export SVG" title="Save diagram as SVG">SVG</button>
+      </div>
+    </div>
+    <span class="legend">Click: focus · Double-click: open<br>Wheel: zoom · Drag: pan</span>
+  </header>
+  ${warning}
+  <div class="canvas" id="canvas">
+    <svg id="diagram" xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 ${width} ${height}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Java UML class diagram">
+      <defs>
+        <marker id="extends-arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth"><path d="M1,1 L10,6 L1,11 Z" fill="var(--vscode-editor-background)" stroke="var(--vscode-descriptionForeground)"/></marker>
+        <marker id="implements-arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth"><path d="M1,1 L10,6 L1,11 Z" fill="var(--vscode-editor-background)" stroke="var(--vscode-descriptionForeground)"/></marker>
+        <marker id="association-arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="strokeWidth"><path d="M0,1 L9,5 L0,9 Z" fill="var(--vscode-descriptionForeground)"/></marker>
+        <marker id="dependency-arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="strokeWidth"><path d="M1,1 L9,5 L1,9" fill="none" stroke="var(--vscode-descriptionForeground)" stroke-width="1.5"/></marker>
+        <marker id="extends-arrow-active" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth"><path d="M1,1 L10,6 L1,11 Z" fill="var(--vscode-editor-background)" stroke="var(--vscode-charts-blue, #3b82f6)"/></marker>
+        <marker id="implements-arrow-active" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth"><path d="M1,1 L10,6 L1,11 Z" fill="var(--vscode-editor-background)" stroke="var(--vscode-charts-blue, #3b82f6)"/></marker>
+        <marker id="association-arrow-active" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="strokeWidth"><path d="M0,1 L9,5 L0,9 Z" fill="var(--vscode-charts-blue, #3b82f6)"/></marker>
+        <marker id="dependency-arrow-active" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="strokeWidth"><path d="M1,1 L9,5 L1,9" fill="none" stroke="var(--vscode-charts-blue, #3b82f6)" stroke-width="1.5"/></marker>
+      </defs>
+      <g class="clusters">${clusters}</g>
+      <g class="edges">${edges}</g>
+      <g class="nodes">${nodes}</g>
+      ${emptyState}
+    </svg>
+  </div>
+  <div id="context-menu" class="context-menu" role="menu" hidden>
+    <button role="menuitem" data-action="relayout">Re-layout (${direction})</button>
+    <button role="menuitem" data-action="zoom-in">Zoom in</button>
+    <button role="menuitem" data-action="zoom-out">Zoom out</button>
+    <button role="menuitem" data-action="fit">Fit diagram</button>
+    <button role="menuitem" data-action="clear-focus">Clear focus</button>
+  </div>
+  <script nonce="${nonce}">
+    const svg = document.getElementById("diagram");
+    const canvas = document.getElementById("canvas");
+    const menu = document.getElementById("context-menu");
+    const searchInput = document.getElementById("search");
+    const vscode = acquireVsCodeApi();
+    const original = { x: 0, y: 0, width: ${width}, height: ${height} };
+    const nodeElements = [...svg.querySelectorAll(".node")];
+    const edgeElements = [...svg.querySelectorAll(".edge")];
+
+    function getFitBox() {
+      const rect = canvas.getBoundingClientRect();
+      const cw = Math.max(1, rect.width);
+      const ch = Math.max(1, rect.height);
+      const pad = 24;
+      const scale = Math.min(cw / (original.width + pad * 2), ch / (original.height + pad * 2));
+      const viewW = cw / Math.max(0.02, scale);
+      const viewH = ch / Math.max(0.02, scale);
+      return {
+        x: original.x + (original.width - viewW) / 2,
+        y: original.y + (original.height - viewH) / 2,
+        w: viewW,
+        h: viewH,
+      };
+    }
+
+    const restoredState = vscode.getState();
+    let view = restoredState && typeof restoredState.w === "number" && Number.isFinite(restoredState.w) && restoredState.w > 0
+      ? { x: restoredState.x, y: restoredState.y, w: restoredState.w, h: restoredState.h }
+      : getFitBox();
+    let selectedId = typeof restoredState?.selectedId === "string" ? restoredState.selectedId : "";
+
+    function saveViewState() {
+      vscode.setState({ x: view.x, y: view.y, w: view.w, h: view.h, selectedId });
+    }
+
+    function applyView() {
+      svg.setAttribute("viewBox", [view.x, view.y, view.w, view.h].join(" "));
+      saveViewState();
+    }
+
+    function screenToSvg(clientX, clientY) {
+      const rect = svg.getBoundingClientRect();
+      const scale = Math.min(rect.width / view.w, rect.height / view.h);
+      const renderedW = view.w * scale;
+      const renderedH = view.h * scale;
+      const offsetX = rect.left + (rect.width - renderedW) / 2;
+      const offsetY = rect.top + (rect.height - renderedH) / 2;
+      return {
+        x: view.x + (clientX - offsetX) / scale,
+        y: view.y + (clientY - offsetY) / scale,
+        scale,
+      };
+    }
+
+    function zoomAt(factor, clientX, clientY) {
+      const pt = screenToSvg(clientX, clientY);
+      const minW = Math.min(260, original.width / 6);
+      const maxW = Math.max(original.width * 3, getFitBox().w * 2);
+      const nextW = Math.max(minW, Math.min(maxW, view.w / factor));
+      const ratio = nextW / view.w;
+      const nextH = view.h * ratio;
+      view.x = pt.x - (pt.x - view.x) * ratio;
+      view.y = pt.y - (pt.y - view.y) * ratio;
+      view.w = nextW;
+      view.h = nextH;
+      applyView();
+    }
+
+    function zoomFromCenter(factor) {
+      const rect = canvas.getBoundingClientRect();
+      zoomAt(factor, rect.left + rect.width / 2, rect.top + rect.height / 2);
+    }
+
+    function fitToScreen() {
+      view = getFitBox();
+      applyView();
+    }
+
+    function focusNode(nodeEl) {
+      if (!nodeEl) return;
+      const cx = Number(nodeEl.dataset.x);
+      const cy = Number(nodeEl.dataset.y);
+      const rect = canvas.getBoundingClientRect();
+      const targetScale = Math.max(0.85, Math.min(1.15, rect.width / 900));
+      view.w = Math.max(300, rect.width / targetScale);
+      view.h = Math.max(200, rect.height / targetScale);
+      view.x = cx - view.w / 2;
+      view.y = cy - view.h / 2;
+      applyView();
+    }
+
+    function applySelection(id) {
+      selectedId = id || "";
+      const hasMatch = selectedId && nodeElements.some(n => n.dataset.id === selectedId);
+      if (!hasMatch) {
+        selectedId = "";
+        svg.classList.remove("has-selection");
+        for (const n of nodeElements) n.classList.remove("is-highlighted", "is-selected");
+        for (const e of edgeElements) e.classList.remove("is-highlighted");
+        saveViewState();
+        return;
+      }
+
+      const connectedNodes = new Set([selectedId]);
+      for (const e of edgeElements) {
+        const match = e.dataset.source === selectedId || e.dataset.target === selectedId;
+        e.classList.toggle("is-highlighted", match);
+        if (match) {
+          connectedNodes.add(e.dataset.source);
+          connectedNodes.add(e.dataset.target);
+        }
+      }
+      for (const n of nodeElements) {
+        n.classList.toggle("is-highlighted", connectedNodes.has(n.dataset.id));
+        n.classList.toggle("is-selected", n.dataset.id === selectedId);
+      }
+      svg.classList.add("has-selection");
+      saveViewState();
+    }
+
+    applyView();
+    if (selectedId) applySelection(selectedId);
+
+    function exportDiagramSvg() {
+      const clone = svg.cloneNode(true);
+      clone.setAttribute("width", String(original.width));
+      clone.setAttribute("height", String(original.height));
+      clone.setAttribute("viewBox", [0, 0, original.width, original.height].join(" "));
+      clone.classList.remove("has-selection", "panning");
+      const styleEl = document.createElementNS("http://www.w3.org/2000/svg", "style");
+      styleEl.textContent = [
+        "svg { background: #1e1e1e; font-family: sans-serif; }",
+        ".cluster rect { fill: rgba(127,127,127,0.08); stroke: #666; stroke-dasharray: 4 3; }",
+        ".cluster text { fill: #aaa; font-size: 11px; font-weight: 600; }",
+        ".node rect { fill: #252526; stroke: #555; stroke-width: 1.5; }",
+        ".node.interface rect { stroke: #4fc1ff; }",
+        ".node.enum rect { stroke: #cca700; }",
+        ".node.record rect { stroke: #89d185; }",
+        ".node.annotation rect { stroke: #b180d7; stroke-dasharray: 4 2; }",
+        ".node.class .type-name { fill: #ee9d28; }",
+        ".node.interface .type-name { fill: #75beff; }",
+        ".node.enum .type-name { fill: #cca700; }",
+        ".node.record .type-name { fill: #89d185; }",
+        ".node.annotation .type-name { fill: #b180d7; }",
+        ".node text { fill: #e0e0e0; font-family: monospace; }",
+        ".node .stereotype { fill: #b180d7; font-size: 11px; }",
+        ".node .type-name { font-size: 14px; font-weight: 600; }",
+        ".node .field { font-size: 11px; }",
+        ".node .field .vis { fill: #999; }",
+        ".node .field .field-name { fill: #9cdcfe; }",
+        ".node .field .field-sep { fill: #888; }",
+        ".node .field .field-type { fill: #4ec9b0; }",
+        ".node .field .field-primitive { fill: #569cd6; }",
+        ".node line { stroke: #555; }",
+        ".edge path { fill: none; stroke: #999; stroke-width: 1.5; }",
+        ".edge.implements path { stroke-dasharray: 6 4; }",
+        ".edge.dependency path { stroke-dasharray: 3 3; }",
+        ".edge text { fill: #bbb; font-size: 10px; text-anchor: middle; paint-order: stroke; stroke: #1e1e1e; stroke-width: 4px; }",
+      ].join("\\n");
+      clone.insertBefore(styleEl, clone.firstChild);
+      const markup = '<?xml version="1.0" encoding="UTF-8"?>\\n' + new XMLSerializer().serializeToString(clone);
+      vscode.postMessage({ type: "exportSvg", svg: markup });
+    }
+
+    function runAction(action) {
+      if (action === "zoom-in") zoomFromCenter(1.25);
+      if (action === "zoom-out") zoomFromCenter(1 / 1.25);
+      if (action === "fit") fitToScreen();
+      if (action === "clear-focus") applySelection("");
+      if (action === "relayout") vscode.postMessage({ type: "relayout" });
+      if (action === "refresh") vscode.postMessage({ type: "refresh" });
+      if (action === "copy-mermaid") vscode.postMessage({ type: "copyMermaid" });
+      if (action === "export-svg") exportDiagramSvg();
+      menu.hidden = true;
+    }
+
+    document.getElementById("zoom-in").addEventListener("click", () => runAction("zoom-in"));
+    document.getElementById("zoom-out").addEventListener("click", () => runAction("zoom-out"));
+    document.getElementById("fit").addEventListener("click", () => runAction("fit"));
+    document.getElementById("relayout").addEventListener("click", () => runAction("relayout"));
+    document.getElementById("refresh").addEventListener("click", () => runAction("refresh"));
+    document.getElementById("copy-mermaid").addEventListener("click", () => runAction("copy-mermaid"));
+    document.getElementById("export-svg").addEventListener("click", () => runAction("export-svg"));
+
+    function postOptions(partial) {
+      vscode.postMessage({ type: "setOptions", ...partial });
+    }
+    document.getElementById("toggle-associations").addEventListener("change", event => {
+      postOptions({ showAssociations: event.target.checked });
+    });
+    document.getElementById("toggle-dependencies").addEventListener("change", event => {
+      postOptions({ showDependencies: event.target.checked });
+    });
+    document.getElementById("toggle-isolated").addEventListener("change", event => {
+      postOptions({ hideIsolated: event.target.checked });
+    });
+    const clusterToggle = document.getElementById("toggle-clusters");
+    if (clusterToggle) {
+      clusterToggle.addEventListener("change", event => {
+        postOptions({ groupByPackage: event.target.checked });
+      });
+    }
+    const packageDropdown = document.getElementById("package-dropdown");
+    const packageTrigger = document.getElementById("package-trigger");
+    const packageMenu = document.getElementById("package-menu");
+    if (packageDropdown && packageTrigger && packageMenu) {
+      packageTrigger.addEventListener("click", event => {
+        event.stopPropagation();
+        const nextOpen = packageMenu.hidden;
+        packageMenu.hidden = !nextOpen;
+        packageTrigger.setAttribute("aria-expanded", String(nextOpen));
+        searchResults.hidden = true;
+      });
+      packageMenu.addEventListener("click", event => {
+        const item = event.target instanceof Element ? event.target.closest("button[data-pkg]") : null;
+        if (!item) return;
+        packageMenu.hidden = true;
+        packageTrigger.setAttribute("aria-expanded", "false");
+        view = getFitBox();
+        saveViewState();
+        postOptions({ selectedPackage: item.dataset.pkg });
+      });
+    }
+
+    const searchItems = ${searchData};
+    const searchDropdown = document.getElementById("search-dropdown");
+    const searchResults = document.getElementById("search-results");
+    let searchActiveIndex = -1;
+
+    function selectTypeById(id, label) {
+      const nodeEl = nodeElements.find(n => n.dataset.id === id);
+      if (nodeEl) {
+        if (label) searchInput.value = label;
+        applySelection(nodeEl.dataset.id);
+        focusNode(nodeEl);
+      }
+      searchResults.hidden = true;
+      searchInput.setAttribute("aria-expanded", "false");
+      searchActiveIndex = -1;
+    }
+
+    function renderSearchResults(query) {
+      const q = query.trim().toLowerCase();
+      const matches = q
+        ? searchItems.filter(item =>
+          item.name.toLowerCase().includes(q) || item.id.toLowerCase().includes(q)
+        )
+        : searchItems;
+      const limited = matches.slice(0, 25);
+      searchResults.innerHTML = "";
+      searchActiveIndex = -1;
+      if (limited.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "dropdown-empty";
+        empty.textContent = "No matching type";
+        searchResults.appendChild(empty);
+      } else {
+        for (const item of limited) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "dropdown-item" + (item.id === selectedId ? " is-active" : "");
+          btn.setAttribute("role", "option");
+          btn.dataset.id = item.id;
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "dropdown-item-name";
+          nameSpan.textContent = item.name;
+          const metaSpan = document.createElement("span");
+          metaSpan.className = "dropdown-item-meta";
+          metaSpan.textContent = item.pkg || item.kind;
+          btn.append(nameSpan, metaSpan);
+          btn.addEventListener("mousedown", event => {
+            event.preventDefault();
+            selectTypeById(item.id, item.name);
+          });
+          searchResults.appendChild(btn);
+        }
+      }
+      searchResults.hidden = false;
+      searchInput.setAttribute("aria-expanded", "true");
+    }
+
+    function updateSearchHighlight() {
+      const items = [...searchResults.querySelectorAll(".dropdown-item")];
+      items.forEach((el, idx) => el.classList.toggle("is-focused", idx === searchActiveIndex));
+      if (searchActiveIndex >= 0 && items[searchActiveIndex]) {
+        items[searchActiveIndex].scrollIntoView({ block: "nearest" });
+      }
+    }
+
+    searchInput.addEventListener("focus", () => {
+      if (packageMenu) {
+        packageMenu.hidden = true;
+        packageTrigger?.setAttribute("aria-expanded", "false");
+      }
+      renderSearchResults(searchInput.value);
+    });
+    searchInput.addEventListener("input", () => {
+      renderSearchResults(searchInput.value);
+    });
+    searchInput.addEventListener("keydown", event => {
+      const items = [...searchResults.querySelectorAll(".dropdown-item")];
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        if (searchResults.hidden) renderSearchResults(searchInput.value);
+        if (items.length > 0) {
+          searchActiveIndex = (searchActiveIndex + 1) % items.length;
+          updateSearchHighlight();
+        }
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        if (items.length > 0) {
+          searchActiveIndex = (searchActiveIndex - 1 + items.length) % items.length;
+          updateSearchHighlight();
+        }
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        const chosen = searchActiveIndex >= 0 ? items[searchActiveIndex] : items[0];
+        if (chosen && chosen.dataset.id) {
+          selectTypeById(chosen.dataset.id, chosen.querySelector(".dropdown-item-name")?.textContent || "");
+        }
+      } else if (event.key === "Escape") {
+        searchResults.hidden = true;
+        searchInput.setAttribute("aria-expanded", "false");
+        if (!searchInput.value) applySelection("");
+        searchInput.blur();
+      }
+    });
+
+    menu.addEventListener("click", event => {
+      const target = event.target instanceof Element ? event.target.closest("button[data-action]") : null;
+      if (target) runAction(target.dataset.action);
+    });
+    svg.addEventListener("contextmenu", event => {
+      event.preventDefault();
+      menu.hidden = false;
+      menu.style.left = Math.max(8, Math.min(event.clientX, window.innerWidth - menu.offsetWidth - 8)) + "px";
+      menu.style.top = Math.max(8, Math.min(event.clientY, window.innerHeight - menu.offsetHeight - 8)) + "px";
+    });
+    document.addEventListener("click", event => {
+      if (!menu.contains(event.target)) menu.hidden = true;
+      if (packageDropdown && !packageDropdown.contains(event.target)) {
+        packageMenu.hidden = true;
+        packageTrigger?.setAttribute("aria-expanded", "false");
+      }
+      if (searchDropdown && !searchDropdown.contains(event.target)) {
+        searchResults.hidden = true;
+        searchInput.setAttribute("aria-expanded", "false");
+      }
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        menu.hidden = true;
+        if (packageMenu) {
+          packageMenu.hidden = true;
+          packageTrigger?.setAttribute("aria-expanded", "false");
+        }
+        searchResults.hidden = true;
+        if (document.activeElement !== searchInput) applySelection("");
+      }
+    });
+
+    svg.addEventListener("wheel", event => {
+      event.preventDefault();
+      if (event.altKey) {
+        const rect = svg.getBoundingClientRect();
+        const scale = Math.min(rect.width / view.w, rect.height / view.h);
+        const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+        view.x += delta / scale;
+        applyView();
+      } else {
+        zoomAt(Math.exp(-event.deltaY * 0.002), event.clientX, event.clientY);
+      }
+    }, { passive: false });
+
+    let activePointerId;
+    let pointerDownTarget = null;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let dragStartViewX = 0;
+    let dragStartViewY = 0;
+    let dragMoved = false;
+    let horizontalOnlyDrag = false;
+
+    svg.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      activePointerId = event.pointerId;
+      pointerDownTarget = event.target;
+      dragStartX = event.clientX;
+      dragStartY = event.clientY;
+      dragStartViewX = view.x;
+      dragStartViewY = view.y;
+      dragMoved = false;
+      horizontalOnlyDrag = event.altKey;
+      svg.classList.add("panning");
+      svg.setPointerCapture(event.pointerId);
+    });
+
+    svg.addEventListener("pointermove", event => {
+      if (event.pointerId !== activePointerId) return;
+      const dx = event.clientX - dragStartX;
+      const dy = event.clientY - dragStartY;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+        dragMoved = true;
+      }
+      const rect = svg.getBoundingClientRect();
+      const scale = Math.min(rect.width / view.w, rect.height / view.h);
+      if (!scale) return;
+      view.x = dragStartViewX - dx / scale;
+      if (!horizontalOnlyDrag) {
+        view.y = dragStartViewY - dy / scale;
+      }
+      applyView();
+    });
+
+    function stopPanning(event) {
+      if (event.pointerId !== activePointerId) return;
+      activePointerId = undefined;
+      svg.classList.remove("panning");
+      if (!dragMoved) {
+        const nodeEl = pointerDownTarget instanceof Element ? pointerDownTarget.closest(".node") : null;
+        if (nodeEl) {
+          if (event.ctrlKey || event.metaKey) {
+            vscode.postMessage({
+              type: "openFile",
+              sourcePath: nodeEl.dataset.sourcePath,
+              typeName: nodeEl.dataset.id,
+            });
+          } else {
+            applySelection(selectedId === nodeEl.dataset.id ? "" : nodeEl.dataset.id);
+          }
+        } else {
+          applySelection("");
+        }
+      }
+    }
+    svg.addEventListener("pointerup", stopPanning);
+    svg.addEventListener("pointercancel", stopPanning);
+    svg.addEventListener("lostpointercapture", stopPanning);
+
+    svg.addEventListener("dblclick", event => {
+      const nodeEl = event.target instanceof Element ? event.target.closest(".node") : null;
+      if (nodeEl && nodeEl.dataset.sourcePath) {
+        vscode.postMessage({
+          type: "openFile",
+          sourcePath: nodeEl.dataset.sourcePath,
+          typeName: nodeEl.dataset.id,
+        });
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
+function renderFieldRow(field: JavaType["fields"][number], index: number): string {
+  const y = 73 + index * 24;
+  const maxContentLen = 39;
+  const prefix = `${field.name}: `;
+  const availableTypeLen = Math.max(8, maxContentLen - prefix.length);
+  const displayName = shorten(field.name, maxContentLen - 4);
+  const displayType = field.type ? shorten(field.type, availableTypeLen) : "";
+  const isPrimitive = /^(?:boolean|byte|short|int|long|char|float|double|void)(?:\[\])*$/.test(field.type.trim());
+  const typeClass = isPrimitive ? "field-primitive" : "field-type";
+  const typePart = displayType
+    ? `<tspan class="field-sep">: </tspan><tspan class="${typeClass}">${escapeHtml(displayType)}</tspan>`
+    : "";
+  return `<text class="field" x="14" y="${y}"><tspan class="vis">${escapeHtml(field.visibility)} </tspan><tspan class="field-name">${escapeHtml(displayName)}</tspan>${typePart}</text>`;
+}
+
+function buildSmoothPath(points: Array<{ x: number; y: number }>): string {
+  if (points.length === 2) {
+    return `M${points[0].x},${points[0].y} L${points[1].x},${points[1].y}`;
+  }
+  const commands = [`M${points[0].x},${points[0].y}`];
+  for (let i = 1; i < points.length - 1; i++) {
+    const midX = (points[i].x + points[i + 1].x) / 2;
+    const midY = (points[i].y + points[i + 1].y) / 2;
+    commands.push(`Q${points[i].x},${points[i].y} ${midX},${midY}`);
+  }
+  const last = points[points.length - 1];
+  commands.push(`L${last.x},${last.y}`);
+  return commands.join(" ");
+}
+
+function formatEdgeLabel(kind: AggregatedRelationship["kind"], labels: string[]): string {
+  if (kind === "dependency") {
+    return "uses";
+  }
+  if (kind !== "association") {
+    return kind;
+  }
+  if (labels.length === 0) {
+    return "association";
+  }
+  if (labels.length === 1) {
+    return labels[0];
+  }
+  if (labels.length === 2) {
+    return `${labels[0]}, ${labels[1]}`;
+  }
+  return `${labels[0]}, ${labels[1]} (+${labels.length - 2})`;
+}
+
+function isRelayoutMessage(message: unknown): message is { type: "relayout" } {
+  return typeof message === "object"
+    && message !== null
+    && "type" in message
+    && message.type === "relayout";
+}
+
+function isRefreshMessage(message: unknown): message is { type: "refresh" } {
+  return typeof message === "object"
+    && message !== null
+    && "type" in message
+    && message.type === "refresh";
+}
+
+function isCopyMermaidMessage(message: unknown): message is { type: "copyMermaid" } {
+  return typeof message === "object"
+    && message !== null
+    && "type" in message
+    && message.type === "copyMermaid";
+}
+
+function isExportSvgMessage(message: unknown): message is { type: "exportSvg"; svg: string } {
+  return typeof message === "object"
+    && message !== null
+    && "type" in message
+    && message.type === "exportSvg"
+    && "svg" in message
+    && typeof message.svg === "string";
+}
+
+function isSetOptionsMessage(
+  message: unknown,
+): message is { type: "setOptions" } & Partial<DiagramFilterOptions> {
+  return typeof message === "object"
+    && message !== null
+    && "type" in message
+    && message.type === "setOptions";
+}
+
+function isOpenFileMessage(
+  message: unknown,
+): message is { type: "openFile"; sourcePath: string; typeName?: string } {
+  return typeof message === "object"
+    && message !== null
+    && "type" in message
+    && message.type === "openFile"
+    && "sourcePath" in message
+    && typeof message.sourcePath === "string";
+}
+
+function nextLayoutDirection(direction: LayoutDirection): LayoutDirection {
+  const index = layoutDirections.indexOf(direction);
+  return layoutDirections[(index + 1) % layoutDirections.length];
+}
+
+function shorten(value: string, maximumLength: number): string {
+  return value.length > maximumLength ? `${value.slice(0, maximumLength - 3)}...` : value;
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, character => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "\"": "&quot;",
+    "'": "&#39;",
+  })[character]!);
+}
