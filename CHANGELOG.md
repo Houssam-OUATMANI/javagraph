@@ -2,6 +2,13 @@
 
 All notable changes to the **Java Graph** extension will be documented in this file.
 
+
+## [1.1.0] - 2026-12-02
+
+### Added
+- **Dependencies**: Added support for `import` statements to be displayed as dependencies.
+
+
 ## [1.0.0] - 2026-12-01
 
 ### Added
