@@ -200,5 +200,54 @@ public @interface Audited {}`,
     expect(mermaid).toContain("<<record>>");
     expect(mermaid).toContain("<<enum>>");
     expect(mermaid).toContain("web_Controller --> domain_OrderDto : cache");
+    expect(mermaid).toContain("+getOrder(UserId id) OrderDto");
+
+    expect(controller.methods).toEqual([
+      {
+        name: "Controller",
+        returnType: "",
+        parameters: [{ name: "log", type: "AuditLog" }],
+        visibility: "+",
+        isConstructor: true,
+      },
+      {
+        name: "getOrder",
+        returnType: "OrderDto",
+        parameters: [{ name: "id", type: "UserId" }],
+        visibility: "+",
+      },
+    ]);
+  });
+
+  test("extracts interface methods, default methods, and varargs signatures", () => {
+    const model = analyzeJavaSources([
+      {
+        path: "Repo.java",
+        content: `package repo;
+public interface Repo {
+  void save(String id, int... flags);
+  default boolean exists(String id) { return false; }
+}`,
+      },
+    ]);
+
+    const repo = model.types[0];
+    expect(repo.methods).toEqual([
+      {
+        name: "save",
+        returnType: "void",
+        parameters: [
+          { name: "id", type: "String" },
+          { name: "flags", type: "int..." },
+        ],
+        visibility: "+",
+      },
+      {
+        name: "exists",
+        returnType: "boolean",
+        parameters: [{ name: "id", type: "String" }],
+        visibility: "+",
+      },
+    ]);
   });
 });

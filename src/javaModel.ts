@@ -11,6 +11,19 @@ export interface JavaField {
   visibility: FieldVisibility;
 }
 
+export interface JavaMethodParameter {
+  name: string;
+  type: string;
+}
+
+export interface JavaMethod {
+  name: string;
+  returnType: string;
+  parameters: JavaMethodParameter[];
+  visibility: FieldVisibility;
+  isConstructor?: boolean;
+}
+
 export interface JavaType {
   id: string;
   name: string;
@@ -19,6 +32,7 @@ export interface JavaType {
   sourcePath: string;
   kind: JavaTypeKind;
   fields: JavaField[];
+  methods: JavaMethod[];
   referencedTypes: string[];
 }
 
@@ -39,6 +53,7 @@ export interface AggregatedRelationship {
 export interface DiagramFilterOptions {
   showAssociations: boolean;
   showDependencies: boolean;
+  showMethods: boolean;
   hideIsolated: boolean;
   selectedPackage: string;
   groupByPackage: boolean;
@@ -177,16 +192,21 @@ function sliceTypeText(typeNode: CstNode | undefined, source: string): string {
     : "";
 }
 
-function fieldVisibility(field: CstNode, isInterfaceConstant: boolean): FieldVisibility {
-  const modifiers = [...childNodes(field, "fieldModifier"), ...childNodes(field, "constantModifier")];
-  for (const modifier of modifiers) {
-    for (const token of tokens(modifier)) {
-      if (token.tokenType.name === "Public") return "+";
-      if (token.tokenType.name === "Protected") return "#";
-      if (token.tokenType.name === "Private") return "-";
+function memberVisibility(
+  node: CstNode,
+  modifierNames: string[],
+  defaultVisibility: FieldVisibility,
+): FieldVisibility {
+  for (const modifierName of modifierNames) {
+    for (const modifier of childNodes(node, modifierName)) {
+      for (const token of tokens(modifier)) {
+        if (token.tokenType.name === "Public") return "+";
+        if (token.tokenType.name === "Protected") return "#";
+        if (token.tokenType.name === "Private") return "-";
+      }
     }
   }
-  return isInterfaceConstant ? "+" : "~";
+  return defaultVisibility;
 }
 
 function memberBodyDeclarations(node: CstNode): CstNode[] {
@@ -206,6 +226,10 @@ function memberBodyDeclarations(node: CstNode): CstNode[] {
   const recordBody = childNodes(node, "recordBody")[0];
   if (recordBody) {
     return childNodes(recordBody, "classBodyDeclaration");
+  }
+  const annotationBody = childNodes(node, "annotationInterfaceBody")[0];
+  if (annotationBody) {
+    return childNodes(annotationBody, "annotationInterfaceMemberDeclaration");
   }
   return [];
 }
@@ -236,7 +260,7 @@ function fieldDeclarations(node: CstNode, source: string): JavaField[] {
     }
     const typeNode = childNodes(target, "unannType")[0] ?? childNodes(target, "unannClassOrInterfaceType")[0];
     const type = sliceTypeText(typeNode, source);
-    const visibility = fieldVisibility(target, Boolean(constant));
+    const visibility = memberVisibility(target, ["fieldModifier", "constantModifier"], constant ? "+" : "~");
     const names = descendants(target, "variableDeclaratorId")
       .map(declarator => childTokens(declarator, "Identifier")[0]?.image)
       .filter((name): name is string => Boolean(name));
@@ -247,14 +271,64 @@ function fieldDeclarations(node: CstNode, source: string): JavaField[] {
   return fields;
 }
 
-function methodAndConstructorTypeTexts(node: CstNode, source: string): string[] {
-  const typeTexts: string[] = [];
+function extractParameters(declarator: CstNode, source: string): JavaMethodParameter[] {
+  const paramList = childNodes(declarator, "formalParameterList")[0];
+  if (!paramList) {
+    return [];
+  }
+  const parameters: JavaMethodParameter[] = [];
+  for (const param of childNodes(paramList, "formalParameter")) {
+    const regular = childNodes(param, "variableParaRegularParameter")[0];
+    if (regular) {
+      const type = sliceTypeText(childNodes(regular, "unannType")[0], source);
+      const idNode = childNodes(regular, "variableDeclaratorId")[0];
+      const name = idNode ? childTokens(idNode, "Identifier")[0]?.image ?? "" : "";
+      if (type) parameters.push({ name, type });
+      continue;
+    }
+    const varargs = childNodes(param, "variableArityParameter")[0];
+    if (varargs) {
+      const baseType = sliceTypeText(childNodes(varargs, "unannType")[0], source);
+      const name = childTokens(varargs, "Identifier")[0]?.image ?? "";
+      if (baseType) parameters.push({ name, type: `${baseType}...` });
+    }
+  }
+  return parameters;
+}
+
+function methodDeclarations(node: CstNode, source: string): JavaMethod[] {
+  const methods: JavaMethod[] = [];
+  const isInterface = node.name === "normalInterfaceDeclaration" || node.name === "annotationInterfaceDeclaration";
+
   for (const member of memberBodyDeclarations(node)) {
     const constructorDecl = childNodes(member, "constructorDeclaration")[0];
     if (constructorDecl) {
-      for (const paramType of descendants(constructorDecl, "unannType")) {
-        const text = sliceTypeText(paramType, source);
-        if (text) typeTexts.push(text);
+      const declarator = childNodes(constructorDecl, "constructorDeclarator")[0];
+      const simpleType = declarator ? childNodes(declarator, "simpleTypeName")[0] : undefined;
+      const name = simpleType ? typeName(simpleType) : undefined;
+      if (declarator && name) {
+        methods.push({
+          name,
+          returnType: "",
+          parameters: extractParameters(declarator, source),
+          visibility: memberVisibility(constructorDecl, ["constructorModifier"], "~"),
+          isConstructor: true,
+        });
+      }
+      continue;
+    }
+
+    const annotationElement = childNodes(member, "annotationInterfaceElementDeclaration")[0];
+    if (annotationElement) {
+      const type = sliceTypeText(childNodes(annotationElement, "unannType")[0], source);
+      const name = childTokens(annotationElement, "Identifier")[0]?.image;
+      if (name) {
+        methods.push({
+          name,
+          returnType: type,
+          parameters: [],
+          visibility: "+",
+        });
       }
       continue;
     }
@@ -266,24 +340,29 @@ function methodAndConstructorTypeTexts(node: CstNode, source: string): string[] 
       continue;
     }
     const header = childNodes(methodDecl, "methodHeader")[0];
-    if (!header) {
+    const declarator = header ? childNodes(header, "methodDeclarator")[0] : undefined;
+    const name = declarator ? childTokens(declarator, "Identifier")[0]?.image : undefined;
+    if (!header || !declarator || !name) {
       continue;
     }
     const result = childNodes(header, "result")[0];
-    if (result) {
-      const returnType = childNodes(result, "unannType")[0];
-      const text = sliceTypeText(returnType, source);
-      if (text) typeTexts.push(text);
-    }
-    const declarator = childNodes(header, "methodDeclarator")[0];
-    if (declarator) {
-      for (const paramType of descendants(declarator, "unannType")) {
-        const text = sliceTypeText(paramType, source);
-        if (text) typeTexts.push(text);
-      }
-    }
+    const returnTypeNode = result ? childNodes(result, "unannType")[0] : undefined;
+    const returnType = returnTypeNode
+      ? sliceTypeText(returnTypeNode, source)
+      : result && childTokens(result, "Void").length > 0 ? "void" : "";
+    const visibility = memberVisibility(
+      methodDecl,
+      ["methodModifier", "interfaceMethodModifier"],
+      isInterface ? "+" : "~",
+    );
+    methods.push({
+      name,
+      returnType,
+      parameters: extractParameters(declarator, source),
+      visibility,
+    });
   }
-  return typeTexts;
+  return methods;
 }
 
 function directClassTypeName(node: CstNode): string | undefined {
@@ -313,6 +392,11 @@ function extractDeclarations(
       : parentName;
 
     if (declaration && qualifiedName) {
+      const methods = methodDeclarations(node, source);
+      const referencedTypes = methods.flatMap(method => [
+        ...(method.returnType && method.returnType !== "void" ? [method.returnType] : []),
+        ...method.parameters.map(param => param.type),
+      ]);
       types.push({
         id: qualifiedName,
         name: [parentName?.split(".").at(-1), name].filter(Boolean).join("."),
@@ -321,7 +405,8 @@ function extractDeclarations(
         sourcePath,
         kind: declaration.kind,
         fields: fieldDeclarations(node, source),
-        referencedTypes: methodAndConstructorTypeTexts(node, source),
+        methods,
+        referencedTypes,
       });
     }
 
@@ -620,6 +705,11 @@ export function toMermaidDiagram(types: JavaType[], relationships: AggregatedRel
     }
     for (const field of type.fields) {
       lines.push(`    ${field.visibility}${field.type ? `${field.type} ` : ""}${field.name}`);
+    }
+    for (const method of type.methods) {
+      const params = method.parameters.map(param => `${param.type}${param.name ? ` ${param.name}` : ""}`).join(", ");
+      const ret = method.returnType ? ` ${method.returnType}` : "";
+      lines.push(`    ${method.visibility}${method.name}(${params})${ret}`);
     }
     lines.push("  }");
   }

@@ -18,6 +18,7 @@ import {
 const excludedFiles = "**/{.git,node_modules,target,build,out,bin}/**";
 const cardWidth = 320;
 const maxVisibleFields = 7;
+const maxVisibleMethods = 6;
 const layoutDirections = ["BT", "LR", "TB", "RL"] as const;
 type LayoutDirection = typeof layoutDirections[number];
 
@@ -219,6 +220,7 @@ async function showDiagram(scope: DiagramScope): Promise<void> {
       const options: DiagramFilterOptions = {
         showAssociations: true,
         showDependencies: Boolean(scope.focusPath),
+        showMethods: true,
         hideIsolated: false,
         selectedPackage: "",
         groupByPackage: allPackages.length >= 2,
@@ -292,6 +294,9 @@ async function showDiagram(scope: DiagramScope): Promise<void> {
           }
           if (typeof message.showDependencies === "boolean") {
             options.showDependencies = message.showDependencies;
+          }
+          if (typeof message.showMethods === "boolean") {
+            options.showMethods = message.showMethods;
           }
           if (typeof message.hideIsolated === "boolean") {
             options.hideIsolated = message.hideIsolated;
@@ -388,7 +393,14 @@ function renderDiagramHtml(
 
   for (const type of types) {
     const shownFields = Math.min(type.fields.length, maxVisibleFields);
-    const height = 72 + shownFields * 24 + (type.fields.length > maxVisibleFields ? 24 : 0);
+    const fieldRowsCount = shownFields + (type.fields.length > maxVisibleFields ? 1 : 0);
+    const visibleMethods = options.showMethods ? type.methods : [];
+    const shownMethods = Math.min(visibleMethods.length, maxVisibleMethods);
+    const methodRowsCount = shownMethods + (visibleMethods.length > maxVisibleMethods ? 1 : 0);
+    const fieldsBottom = fieldRowsCount > 0 ? 66 + fieldRowsCount * 22 + 6 : 58;
+    const height = methodRowsCount > 0
+      ? fieldsBottom + 8 + methodRowsCount * 22 + 8
+      : fieldRowsCount > 0 ? fieldsBottom + 2 : 72;
     graph.setNode(type.id, { kind: "type", type, width: cardWidth, height });
     if (useClusters && type.packageName) {
       graph.setParent(type.id, `pkg:${type.packageName}`);
@@ -447,11 +459,27 @@ function renderDiagramHtml(
     const x = node.x - node.width / 2;
     const y = node.y - node.height / 2;
     const fields = type.fields.slice(0, maxVisibleFields);
-    const fieldRows = fields.map((field, index) => renderFieldRow(field, index)).join("");
-    const extraFields = type.fields.length > maxVisibleFields
-      ? `<text class="field more-fields" x="14" y="${73 + maxVisibleFields * 24}">... ${type.fields.length - maxVisibleFields} more</text>`
+    const hasMoreFields = type.fields.length > maxVisibleFields;
+    const fieldRowsCount = fields.length + (hasMoreFields ? 1 : 0);
+    const fieldRows = fields.map((field, index) => renderFieldRow(field, 76 + index * 22)).join("");
+    const extraFields = hasMoreFields
+      ? `<text class="field more-fields" x="14" y="${76 + maxVisibleFields * 22}">... ${type.fields.length - maxVisibleFields} more</text>`
       : "";
-    return `<g class="node ${type.kind}" data-id="${escapeHtml(type.id)}" data-name="${escapeHtml(type.name)}" data-source-path="${escapeHtml(type.sourcePath)}" data-x="${node.x}" data-y="${node.y}" data-w="${node.width}" data-h="${node.height}" transform="translate(${x},${y})"><rect width="${node.width}" height="${node.height}" rx="7"/><text class="stereotype" x="14" y="21">«${type.kind}»</text><text class="type-name" x="14" y="47">${escapeHtml(shorten(type.name, 38))}</text><line x1="0" y1="58" x2="${node.width}" y2="58"/>${fieldRows}${extraFields}<title>${escapeHtml(type.qualifiedName)} (double-click to open)</title></g>`;
+
+    const visibleMethods = options.showMethods ? type.methods : [];
+    const methods = visibleMethods.slice(0, maxVisibleMethods);
+    const hasMoreMethods = visibleMethods.length > maxVisibleMethods;
+    const fieldsBottom = fieldRowsCount > 0 ? 66 + fieldRowsCount * 22 + 6 : 58;
+    const methodDivider = methods.length > 0 && fieldRowsCount > 0
+      ? `<line x1="0" y1="${fieldsBottom}" x2="${node.width}" y2="${fieldsBottom}"/>`
+      : "";
+    const methodsStartY = fieldsBottom + 18;
+    const methodRows = methods.map((method, index) => renderMethodRow(method, methodsStartY + index * 22)).join("");
+    const extraMethods = hasMoreMethods
+      ? `<text class="field more-fields" x="14" y="${methodsStartY + maxVisibleMethods * 22}">... ${visibleMethods.length - maxVisibleMethods} more</text>`
+      : "";
+
+    return `<g class="node ${type.kind}" data-id="${escapeHtml(type.id)}" data-name="${escapeHtml(type.name)}" data-source-path="${escapeHtml(type.sourcePath)}" data-x="${node.x}" data-y="${node.y}" data-w="${node.width}" data-h="${node.height}" transform="translate(${x},${y})"><rect width="${node.width}" height="${node.height}" rx="7"/><text class="stereotype" x="14" y="21">«${type.kind}»</text><text class="type-name" x="14" y="47">${escapeHtml(shorten(type.name, 38))}</text><line x1="0" y1="58" x2="${node.width}" y2="58"/>${fieldRows}${extraFields}${methodDivider}${methodRows}${extraMethods}<title>${escapeHtml(type.qualifiedName)} (double-click to open)</title></g>`;
   }).join("");
 
   const emptyState = types.length === 0
@@ -569,6 +597,7 @@ function renderDiagramHtml(
     .node .field .field-sep { fill: var(--vscode-descriptionForeground); }
     .node .field .field-type { fill: var(--vscode-symbolIcon-typeParameterForeground, var(--vscode-symbolIcon-classForeground, var(--vscode-textLink-foreground))); }
     .node .field .field-primitive { fill: var(--vscode-symbolIcon-keywordForeground, var(--vscode-textLink-foreground)); }
+    .node .field .method-name { fill: var(--vscode-symbolIcon-methodForeground, var(--vscode-symbolIcon-functionForeground, var(--vscode-charts-yellow, var(--vscode-foreground)))); }
     .node .more-fields { fill: var(--vscode-descriptionForeground); }
     .node line { stroke: var(--vscode-panel-border); }
     .edge { transition: opacity 0.12s ease; }
@@ -605,6 +634,7 @@ function renderDiagramHtml(
         </div>
         <div class="dropdown-menu" id="search-results" role="listbox" hidden></div>
       </div>
+      <label class="toggle" title="Show method signatures"><input type="checkbox" id="toggle-methods"${options.showMethods ? " checked" : ""}><span class="toggle-dot" aria-hidden="true"></span><span>Methods</span></label>
       <label class="toggle" title="Show field associations"><input type="checkbox" id="toggle-associations"${options.showAssociations ? " checked" : ""}><span class="toggle-dot" aria-hidden="true"></span><span>Associations</span></label>
       <label class="toggle" title="Show constructor/method dependencies"><input type="checkbox" id="toggle-dependencies"${options.showDependencies ? " checked" : ""}><span class="toggle-dot" aria-hidden="true"></span><span>Dependencies</span></label>
       <label class="toggle" title="Hide types with no visible relationships"><input type="checkbox" id="toggle-isolated"${options.hideIsolated ? " checked" : ""}><span class="toggle-dot" aria-hidden="true"></span><span>Hide isolated</span></label>
@@ -806,6 +836,7 @@ function renderDiagramHtml(
         ".node .field .field-sep { fill: #888; }",
         ".node .field .field-type { fill: #4ec9b0; }",
         ".node .field .field-primitive { fill: #569cd6; }",
+        ".node .field .method-name { fill: #dcdcaa; }",
         ".node line { stroke: #555; }",
         ".edge path { fill: none; stroke: #999; stroke-width: 1.5; }",
         ".edge.implements path { stroke-dasharray: 6 4; }",
@@ -840,6 +871,9 @@ function renderDiagramHtml(
     function postOptions(partial) {
       vscode.postMessage({ type: "setOptions", ...partial });
     }
+    document.getElementById("toggle-methods").addEventListener("change", event => {
+      postOptions({ showMethods: event.target.checked });
+    });
     document.getElementById("toggle-associations").addEventListener("change", event => {
       postOptions({ showAssociations: event.target.checked });
     });
@@ -1108,19 +1142,54 @@ function renderDiagramHtml(
 </html>`;
 }
 
-function renderFieldRow(field: JavaType["fields"][number], index: number): string {
-  const y = 73 + index * 24;
+function isPrimitiveJavaType(type: string): boolean {
+  return /^(?:boolean|byte|short|int|long|char|float|double|void)(?:\[\])*$/.test(type.trim());
+}
+
+function renderFieldRow(field: JavaType["fields"][number], y: number): string {
   const maxContentLen = 39;
   const prefix = `${field.name}: `;
   const availableTypeLen = Math.max(8, maxContentLen - prefix.length);
   const displayName = shorten(field.name, maxContentLen - 4);
   const displayType = field.type ? shorten(field.type, availableTypeLen) : "";
-  const isPrimitive = /^(?:boolean|byte|short|int|long|char|float|double|void)(?:\[\])*$/.test(field.type.trim());
-  const typeClass = isPrimitive ? "field-primitive" : "field-type";
+  const typeClass = isPrimitiveJavaType(field.type) ? "field-primitive" : "field-type";
   const typePart = displayType
     ? `<tspan class="field-sep">: </tspan><tspan class="${typeClass}">${escapeHtml(displayType)}</tspan>`
     : "";
   return `<text class="field" x="14" y="${y}"><tspan class="vis">${escapeHtml(field.visibility)} </tspan><tspan class="field-name">${escapeHtml(displayName)}</tspan>${typePart}</text>`;
+}
+
+function renderMethodRow(method: JavaType["methods"][number], y: number): string {
+  const maxContentLen = 40;
+  const paramStr = method.parameters
+    .map(p => (p.name ? `${p.type} ${p.name}` : p.type))
+    .join(", ");
+  const retSuffix = method.returnType ? `: ${method.returnType}` : "";
+  const rawSig = `${method.name}(${paramStr})${retSuffix}`;
+
+  if (rawSig.length <= maxContentLen) {
+    const paramParts = method.parameters.map((param, index) => {
+      const sep = index > 0 ? `<tspan class="field-sep">, </tspan>` : "";
+      const pTypeClass = isPrimitiveJavaType(param.type.replace(/\.\.\.$/, "")) ? "field-primitive" : "field-type";
+      const pName = param.name ? `<tspan class="field-name"> ${escapeHtml(param.name)}</tspan>` : "";
+      return `${sep}<tspan class="${pTypeClass}">${escapeHtml(param.type)}</tspan>${pName}`;
+    }).join("");
+    const retClass = isPrimitiveJavaType(method.returnType) ? "field-primitive" : "field-type";
+    const retPart = method.returnType
+      ? `<tspan class="field-sep">: </tspan><tspan class="${retClass}">${escapeHtml(method.returnType)}</tspan>`
+      : "";
+    return `<text class="field" x="14" y="${y}"><tspan class="vis">${escapeHtml(method.visibility)} </tspan><tspan class="method-name">${escapeHtml(method.name)}</tspan><tspan class="field-sep">(</tspan>${paramParts}<tspan class="field-sep">)</tspan>${retPart}</text>`;
+  }
+
+  // Compact signature if full parameter names exceed card width
+  const compactParams = method.parameters.map(p => p.type).join(", ");
+  const availableParams = Math.max(3, maxContentLen - method.name.length - retSuffix.length - 2);
+  const shownParams = compactParams.length > availableParams ? shorten(compactParams, availableParams) : compactParams;
+  const retClass = isPrimitiveJavaType(method.returnType) ? "field-primitive" : "field-type";
+  const retPart = method.returnType
+    ? `<tspan class="field-sep">: </tspan><tspan class="${retClass}">${escapeHtml(shorten(method.returnType, 14))}</tspan>`
+    : "";
+  return `<text class="field" x="14" y="${y}"><tspan class="vis">${escapeHtml(method.visibility)} </tspan><tspan class="method-name">${escapeHtml(shorten(method.name, 22))}</tspan><tspan class="field-sep">(</tspan><tspan class="field-type">${escapeHtml(shownParams)}</tspan><tspan class="field-sep">)</tspan>${retPart}</text>`;
 }
 
 function buildSmoothPath(points: Array<{ x: number; y: number }>): string {
