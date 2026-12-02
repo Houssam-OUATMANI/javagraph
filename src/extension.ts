@@ -490,7 +490,14 @@ function renderDiagramHtml(
       ? `<text class="field more-fields" x="14" y="${methodsStartY + maxVisibleMethods * 22}">... ${visibleMethods.length - maxVisibleMethods} more</text>`
       : "";
 
-    return `<g class="node ${type.kind}" data-id="${escapeHtml(type.id)}" data-name="${escapeHtml(type.name)}" data-source-path="${escapeHtml(type.sourcePath)}" data-x="${node.x}" data-y="${node.y}" data-w="${node.width}" data-h="${node.height}" data-methods-y="${methodsStartY}" transform="translate(${x},${y})"><rect class="card-bg" width="${node.width}" height="${node.height}" rx="7"/><text class="stereotype" x="14" y="21">«${type.kind}»</text><text class="type-name" x="14" y="47">${escapeHtml(shorten(type.name, Math.max(36, maxChars - 2)))}</text><line class="header-divider" x1="0" y1="58" x2="${node.width}" y2="58"/><g class="fields-group">${fieldRows}</g>${extraFields}${methodDivider}<g class="methods-group">${methodRows}</g>${extraMethods}<rect class="resize-handle" x="${node.width - 8}" y="0" width="8" height="${node.height}" rx="2"><title>Drag to resize · Double-click to fit</title></rect><title>${escapeHtml(type.qualifiedName)} (double-click to open)</title></g>`;
+    const hasTruncated = type.name.length > Math.max(36, maxChars - 2)
+      || fields.some(f => (`${f.name}: ${f.type}`).length > maxChars)
+      || methods.some(m => (`${m.name}(${m.parameters.map(p => (p.name ? `${p.type} ${p.name}` : p.type)).join(", ")})${m.returnType ? `: ${m.returnType}` : ""}`).length > maxChars);
+    const isExpanded = node.width > minCardWidth;
+    const fitBtn = `<g class="card-fit-btn${hasTruncated || isExpanded ? " has-overflow" : ""}" transform="translate(${node.width - 28}, 10)"><rect width="20" height="18" rx="4"/><path d="M5,9 L15,9 M7,6.5 L4.5,9 L7,11.5 M13,6.5 L15.5,9 L13,11.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><title>Click to expand / collapse card width</title></g>`;
+    const grip = `<g class="resize-grip" transform="translate(${node.width - 6}, ${Math.max(24, node.height / 2 - 10)})"><line x1="0" y1="0" x2="0" y2="20"/><line x1="3" y1="3" x2="3" y2="17"/></g>`;
+
+    return `<g class="node ${type.kind}" data-id="${escapeHtml(type.id)}" data-name="${escapeHtml(type.name)}" data-source-path="${escapeHtml(type.sourcePath)}" data-x="${node.x}" data-y="${node.y}" data-w="${node.width}" data-h="${node.height}" data-methods-y="${methodsStartY}" transform="translate(${x},${y})"><rect class="card-bg" width="${node.width}" height="${node.height}" rx="7"/><text class="stereotype" x="14" y="21">«${type.kind}»</text><text class="type-name" x="14" y="47">${escapeHtml(shorten(type.name, Math.max(36, maxChars - 2)))}</text><line class="header-divider" x1="0" y1="58" x2="${node.width}" y2="58"/><g class="fields-group">${fieldRows}</g>${extraFields}${methodDivider}<g class="methods-group">${methodRows}</g>${extraMethods}${fitBtn}${grip}<rect class="resize-handle" x="${node.width - 10}" y="0" width="14" height="${node.height}" rx="2"><title>Drag right edge to resize · Double-click to fit</title></rect><title>${escapeHtml(type.qualifiedName)} (double-click to open)</title></g>`;
   }).join("");
 
   const cardDetailsJson = JSON.stringify(
@@ -606,7 +613,17 @@ function renderDiagramHtml(
     .node.is-highlighted rect.card-bg { stroke: var(--vscode-charts-orange, #e8912d); stroke-width: 2; }
     .node.is-selected rect.card-bg { stroke: var(--vscode-charts-orange, #f59e0b); stroke-width: 2.5; }
     .node .resize-handle { fill: transparent; cursor: ew-resize; transition: fill 0.12s ease; }
-    .node .resize-handle:hover, .node.resizing .resize-handle { fill: color-mix(in srgb, var(--vscode-focusBorder) 35%, transparent); }
+    .node .resize-grip line { stroke: var(--vscode-descriptionForeground); stroke-width: 1.5; stroke-linecap: round; opacity: 0; transition: opacity 0.12s ease, stroke 0.12s ease; }
+    .node:hover .resize-grip line { opacity: 0.55; }
+    .node.resizing .resize-grip line, .node .resize-handle:hover ~ .resize-grip line { opacity: 1; stroke: var(--vscode-focusBorder); }
+    .node:has(.resize-handle:hover) .resize-grip line { opacity: 1; stroke: var(--vscode-focusBorder); }
+    .node.resizing .resize-handle, .node .resize-handle:hover { fill: color-mix(in srgb, var(--vscode-focusBorder) 22%, transparent); }
+    .node .card-fit-btn { cursor: pointer; opacity: 0; transition: opacity 0.12s ease; color: var(--vscode-descriptionForeground); }
+    .node .card-fit-btn.has-overflow { opacity: 0.65; }
+    .node:hover .card-fit-btn { opacity: 1; }
+    .node .card-fit-btn rect { fill: var(--vscode-editor-background); stroke: var(--vscode-panel-border); stroke-width: 1; }
+    .node .card-fit-btn:hover rect { stroke: var(--vscode-focusBorder); fill: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground)); }
+    .node .card-fit-btn:hover { color: var(--vscode-foreground); }
     .node text { fill: var(--vscode-foreground); font-family: var(--vscode-editor-font-family); }
     .node .stereotype { fill: var(--vscode-symbolIcon-keywordForeground, var(--vscode-descriptionForeground)); font-size: 11px; }
     .node .type-name { font-size: 14px; font-weight: 600; }
@@ -1112,8 +1129,17 @@ function renderDiagramHtml(
       const bg = nodeEl.querySelector("rect.card-bg");
       if (bg) bg.setAttribute("width", String(clamped));
       const handle = nodeEl.querySelector("rect.resize-handle");
-      if (handle) handle.setAttribute("x", String(clamped - 8));
-      for (const line of nodeEl.querySelectorAll("line")) {
+      if (handle) handle.setAttribute("x", String(clamped - 10));
+      const grip = nodeEl.querySelector("g.resize-grip");
+      if (grip) {
+        const halfHVal = Number(nodeEl.dataset.h) || 72;
+        grip.setAttribute("transform", "translate(" + (clamped - 6) + "," + Math.max(24, halfHVal / 2 - 10) + ")");
+      }
+      const fitBtnEl = nodeEl.querySelector("g.card-fit-btn");
+      if (fitBtnEl) {
+        fitBtnEl.setAttribute("transform", "translate(" + (clamped - 28) + ", 10)");
+      }
+      for (const line of nodeEl.querySelectorAll("line.header-divider, line.method-divider")) {
         line.setAttribute("x2", String(clamped));
       }
 
@@ -1244,6 +1270,22 @@ function renderDiagramHtml(
       handle.addEventListener("dblclick", event => {
         event.stopPropagation();
         const nodeEl = handle.closest(".node");
+        if (!nodeEl) return;
+        const currentW = Number(nodeEl.dataset.w) || ${minCardWidth};
+        const idealW = computeIdealCardWidth(nodeEl);
+        const targetW = currentW >= idealW - 4 && currentW > ${minCardWidth} ? ${minCardWidth} : idealW;
+        applyCardWidth(nodeEl, targetW);
+        vscode.postMessage({ type: "setNodeWidth", id: nodeEl.dataset.id, width: targetW });
+      });
+    }
+
+    for (const fitBtnEl of svg.querySelectorAll(".card-fit-btn")) {
+      fitBtnEl.addEventListener("pointerdown", event => {
+        event.stopPropagation();
+      });
+      fitBtnEl.addEventListener("click", event => {
+        event.stopPropagation();
+        const nodeEl = fitBtnEl.closest(".node");
         if (!nodeEl) return;
         const currentW = Number(nodeEl.dataset.w) || ${minCardWidth};
         const idealW = computeIdealCardWidth(nodeEl);
