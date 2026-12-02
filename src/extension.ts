@@ -16,7 +16,8 @@ import {
 } from "./javaModel.js";
 
 const excludedFiles = "**/{.git,node_modules,target,build,out,bin}/**";
-const cardWidth = 320;
+const minCardWidth = 320;
+const maxCardWidth = 960;
 const maxVisibleFields = 7;
 const maxVisibleMethods = 6;
 const layoutDirections = ["BT", "LR", "TB", "RL"] as const;
@@ -226,6 +227,7 @@ async function showDiagram(scope: DiagramScope): Promise<void> {
         groupByPackage: allPackages.length >= 2,
       };
       let direction: LayoutDirection = "BT";
+      const nodeWidths = new Map<string, number>();
 
       const panel = vscode.window.createWebviewPanel(
         "javaGraph.diagram",
@@ -245,6 +247,7 @@ async function showDiagram(scope: DiagramScope): Promise<void> {
           aggregated,
           allPackages,
           options,
+          nodeWidths,
           skippedFiles,
           scope.scopeLabel,
           direction,
@@ -312,6 +315,11 @@ async function showDiagram(scope: DiagramScope): Promise<void> {
         }
         if (isOpenFileMessage(message)) {
           await openTypeSource(message.sourcePath, message.typeName);
+          return;
+        }
+        if (isSetNodeWidthMessage(message)) {
+          const clamped = Math.max(minCardWidth, Math.min(maxCardWidth, Math.round(message.width)));
+          nodeWidths.set(message.id, clamped);
         }
       });
 
@@ -367,6 +375,7 @@ function renderDiagramHtml(
   relationships: AggregatedRelationship[],
   allPackages: string[],
   options: DiagramFilterOptions,
+  nodeWidths: Map<string, number>,
   failedFiles: number,
   scopeLabel: string,
   direction: LayoutDirection,
@@ -401,6 +410,7 @@ function renderDiagramHtml(
     const height = methodRowsCount > 0
       ? fieldsBottom + 8 + methodRowsCount * 22 + 8
       : fieldRowsCount > 0 ? fieldsBottom + 2 : 72;
+    const cardWidth = Math.max(minCardWidth, Math.min(maxCardWidth, nodeWidths.get(type.id) ?? minCardWidth));
     graph.setNode(type.id, { kind: "type", type, width: cardWidth, height });
     if (useClusters && type.packageName) {
       graph.setParent(type.id, `pkg:${type.packageName}`);
@@ -458,10 +468,11 @@ function renderDiagramHtml(
     }
     const x = node.x - node.width / 2;
     const y = node.y - node.height / 2;
+    const maxChars = Math.max(38, Math.floor((node.width - 28) / 6.7));
     const fields = type.fields.slice(0, maxVisibleFields);
     const hasMoreFields = type.fields.length > maxVisibleFields;
     const fieldRowsCount = fields.length + (hasMoreFields ? 1 : 0);
-    const fieldRows = fields.map((field, index) => renderFieldRow(field, 76 + index * 22)).join("");
+    const fieldRows = fields.map((field, index) => renderFieldRow(field, 76 + index * 22, maxChars)).join("");
     const extraFields = hasMoreFields
       ? `<text class="field more-fields" x="14" y="${76 + maxVisibleFields * 22}">... ${type.fields.length - maxVisibleFields} more</text>`
       : "";
@@ -471,16 +482,27 @@ function renderDiagramHtml(
     const hasMoreMethods = visibleMethods.length > maxVisibleMethods;
     const fieldsBottom = fieldRowsCount > 0 ? 66 + fieldRowsCount * 22 + 6 : 58;
     const methodDivider = methods.length > 0 && fieldRowsCount > 0
-      ? `<line x1="0" y1="${fieldsBottom}" x2="${node.width}" y2="${fieldsBottom}"/>`
+      ? `<line class="method-divider" x1="0" y1="${fieldsBottom}" x2="${node.width}" y2="${fieldsBottom}"/>`
       : "";
     const methodsStartY = fieldsBottom + 18;
-    const methodRows = methods.map((method, index) => renderMethodRow(method, methodsStartY + index * 22)).join("");
+    const methodRows = methods.map((method, index) => renderMethodRow(method, methodsStartY + index * 22, maxChars)).join("");
     const extraMethods = hasMoreMethods
       ? `<text class="field more-fields" x="14" y="${methodsStartY + maxVisibleMethods * 22}">... ${visibleMethods.length - maxVisibleMethods} more</text>`
       : "";
 
-    return `<g class="node ${type.kind}" data-id="${escapeHtml(type.id)}" data-name="${escapeHtml(type.name)}" data-source-path="${escapeHtml(type.sourcePath)}" data-x="${node.x}" data-y="${node.y}" data-w="${node.width}" data-h="${node.height}" transform="translate(${x},${y})"><rect width="${node.width}" height="${node.height}" rx="7"/><text class="stereotype" x="14" y="21">«${type.kind}»</text><text class="type-name" x="14" y="47">${escapeHtml(shorten(type.name, 38))}</text><line x1="0" y1="58" x2="${node.width}" y2="58"/>${fieldRows}${extraFields}${methodDivider}${methodRows}${extraMethods}<title>${escapeHtml(type.qualifiedName)} (double-click to open)</title></g>`;
+    return `<g class="node ${type.kind}" data-id="${escapeHtml(type.id)}" data-name="${escapeHtml(type.name)}" data-source-path="${escapeHtml(type.sourcePath)}" data-x="${node.x}" data-y="${node.y}" data-w="${node.width}" data-h="${node.height}" data-methods-y="${methodsStartY}" transform="translate(${x},${y})"><rect class="card-bg" width="${node.width}" height="${node.height}" rx="7"/><text class="stereotype" x="14" y="21">«${type.kind}»</text><text class="type-name" x="14" y="47">${escapeHtml(shorten(type.name, Math.max(36, maxChars - 2)))}</text><line class="header-divider" x1="0" y1="58" x2="${node.width}" y2="58"/><g class="fields-group">${fieldRows}</g>${extraFields}${methodDivider}<g class="methods-group">${methodRows}</g>${extraMethods}<rect class="resize-handle" x="${node.width - 8}" y="0" width="8" height="${node.height}" rx="2"><title>Drag to resize · Double-click to fit</title></rect><title>${escapeHtml(type.qualifiedName)} (double-click to open)</title></g>`;
   }).join("");
+
+  const cardDetailsJson = JSON.stringify(
+    Object.fromEntries(types.map(type => [
+      type.id,
+      {
+        name: type.name,
+        fields: type.fields.slice(0, maxVisibleFields),
+        methods: (options.showMethods ? type.methods : []).slice(0, maxVisibleMethods),
+      },
+    ])),
+  ).replace(/</g, "\\u003c");
 
   const emptyState = types.length === 0
     ? `<text class="empty-state" x="${width / 2}" y="${height / 2}" text-anchor="middle">No types match the current filters.</text>`
@@ -579,10 +601,12 @@ function renderDiagramHtml(
     .cluster rect { fill: var(--vscode-sideBar-background, rgba(127, 127, 127, 0.06)); stroke: var(--vscode-panel-border); stroke-width: 1; stroke-dasharray: 4 3; }
     .cluster text { fill: var(--vscode-symbolIcon-namespaceForeground, var(--vscode-symbolIcon-packageForeground, var(--vscode-descriptionForeground))); font-size: 11px; font-weight: 600; font-family: var(--vscode-editor-font-family); }
     .node { cursor: pointer; transition: opacity 0.12s ease; }
-    .node rect { fill: var(--vscode-editorWidget-background); stroke: var(--vscode-panel-border); stroke-width: 1.5; transition: stroke 0.12s ease, stroke-width 0.12s ease; }
-    .node.annotation rect { stroke-dasharray: 4 2; }
-    .node.is-highlighted rect { stroke: var(--vscode-charts-orange, #e8912d); stroke-width: 2; }
-    .node.is-selected rect { stroke: var(--vscode-charts-orange, #f59e0b); stroke-width: 2.5; }
+    .node rect.card-bg { fill: var(--vscode-editorWidget-background); stroke: var(--vscode-panel-border); stroke-width: 1.5; transition: stroke 0.12s ease, stroke-width 0.12s ease; }
+    .node.annotation rect.card-bg { stroke-dasharray: 4 2; }
+    .node.is-highlighted rect.card-bg { stroke: var(--vscode-charts-orange, #e8912d); stroke-width: 2; }
+    .node.is-selected rect.card-bg { stroke: var(--vscode-charts-orange, #f59e0b); stroke-width: 2.5; }
+    .node .resize-handle { fill: transparent; cursor: ew-resize; transition: fill 0.12s ease; }
+    .node .resize-handle:hover, .node.resizing .resize-handle { fill: color-mix(in srgb, var(--vscode-focusBorder) 35%, transparent); }
     .node text { fill: var(--vscode-foreground); font-family: var(--vscode-editor-font-family); }
     .node .stereotype { fill: var(--vscode-symbolIcon-keywordForeground, var(--vscode-descriptionForeground)); font-size: 11px; }
     .node .type-name { font-size: 14px; font-weight: 600; }
@@ -1061,6 +1085,174 @@ function renderDiagramHtml(
       }
     }, { passive: false });
 
+    function isPrimitiveJavaType(type) {
+      return /^(?:boolean|byte|short|int|long|char|float|double|void)(?:\\[\\])*$/.test((type || "").trim());
+    }
+    function shortenText(val, maxLen) {
+      return val.length > maxLen ? val.slice(0, Math.max(1, maxLen - 3)) + "..." : val;
+    }
+    function svgSpan(cls, text) {
+      const t = document.createElementNS("http://www.w3.org/2000/svg", "tspan");
+      t.setAttribute("class", cls);
+      t.textContent = text;
+      return t;
+    }
+
+    const cardDetails = ${cardDetailsJson};
+
+    function applyCardWidth(nodeEl, newWidth) {
+      const clamped = Math.max(${minCardWidth}, Math.min(${maxCardWidth}, Math.round(newWidth)));
+      const prevW = Number(nodeEl.dataset.w) || ${minCardWidth};
+      const centerX = Number(nodeEl.dataset.x);
+      const halfH = (Number(nodeEl.dataset.h) || 72) / 2;
+      const yPos = Number(nodeEl.dataset.y) - halfH;
+      nodeEl.dataset.w = String(clamped);
+      nodeEl.setAttribute("transform", "translate(" + (centerX - clamped / 2) + "," + yPos + ")");
+
+      const bg = nodeEl.querySelector("rect.card-bg");
+      if (bg) bg.setAttribute("width", String(clamped));
+      const handle = nodeEl.querySelector("rect.resize-handle");
+      if (handle) handle.setAttribute("x", String(clamped - 8));
+      for (const line of nodeEl.querySelectorAll("line")) {
+        line.setAttribute("x2", String(clamped));
+      }
+
+      const details = cardDetails[nodeEl.dataset.id];
+      if (!details) return;
+      const maxChars = Math.max(38, Math.floor((clamped - 28) / 6.7));
+      const titleEl = nodeEl.querySelector(".type-name");
+      if (titleEl) titleEl.textContent = shortenText(details.name, Math.max(36, maxChars - 2));
+
+      const fieldsGroup = nodeEl.querySelector(".fields-group");
+      if (fieldsGroup) {
+        fieldsGroup.innerHTML = "";
+        details.fields.forEach((field, idx) => {
+          const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
+          text.setAttribute("class", "field");
+          text.setAttribute("x", "14");
+          text.setAttribute("y", String(76 + idx * 22));
+          const availType = Math.max(8, maxChars - (field.name.length + 2));
+          const dName = shortenText(field.name, maxChars - 4);
+          const dType = field.type ? shortenText(field.type, availType) : "";
+          text.appendChild(svgSpan("vis", field.visibility + " "));
+          text.appendChild(svgSpan("field-name", dName));
+          if (dType) {
+            text.appendChild(svgSpan("field-sep", ": "));
+            text.appendChild(svgSpan(isPrimitiveJavaType(field.type) ? "field-primitive" : "field-type", dType));
+          }
+          fieldsGroup.appendChild(text);
+        });
+      }
+
+      const methodsGroup = nodeEl.querySelector(".methods-group");
+      const methodsStartY = Number(nodeEl.dataset.methodsY) || 76;
+      if (methodsGroup) {
+        methodsGroup.innerHTML = "";
+        details.methods.forEach((method, idx) => {
+          const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
+          text.setAttribute("class", "field");
+          text.setAttribute("x", "14");
+          text.setAttribute("y", String(methodsStartY + idx * 22));
+          const paramStr = method.parameters.map(p => (p.name ? p.type + " " + p.name : p.type)).join(", ");
+          const retSuffix = method.returnType ? ": " + method.returnType : "";
+          const rawSig = method.name + "(" + paramStr + ")" + retSuffix;
+          text.appendChild(svgSpan("vis", method.visibility + " "));
+          if (rawSig.length <= maxChars) {
+            text.appendChild(svgSpan("method-name", method.name));
+            text.appendChild(svgSpan("field-sep", "("));
+            method.parameters.forEach((p, pIdx) => {
+              if (pIdx > 0) text.appendChild(svgSpan("field-sep", ", "));
+              const pCls = isPrimitiveJavaType(p.type.replace(/\\.\\.\\.$/, "")) ? "field-primitive" : "field-type";
+              text.appendChild(svgSpan(pCls, p.type));
+              if (p.name) text.appendChild(svgSpan("field-name", " " + p.name));
+            });
+            text.appendChild(svgSpan("field-sep", ")"));
+            if (method.returnType) {
+              text.appendChild(svgSpan("field-sep", ": "));
+              text.appendChild(svgSpan(isPrimitiveJavaType(method.returnType) ? "field-primitive" : "field-type", method.returnType));
+            }
+          } else {
+            const compactParams = method.parameters.map(p => p.type).join(", ");
+            const availParams = Math.max(3, maxChars - method.name.length - retSuffix.length - 2);
+            const shownParams = compactParams.length > availParams ? shortenText(compactParams, availParams) : compactParams;
+            text.appendChild(svgSpan("method-name", shortenText(method.name, Math.max(18, maxChars - 16))));
+            text.appendChild(svgSpan("field-sep", "("));
+            text.appendChild(svgSpan("field-type", shownParams));
+            text.appendChild(svgSpan("field-sep", ")"));
+            if (method.returnType) {
+              text.appendChild(svgSpan("field-sep", ": "));
+              text.appendChild(svgSpan(isPrimitiveJavaType(method.returnType) ? "field-primitive" : "field-type", shortenText(method.returnType, 16)));
+            }
+          }
+          methodsGroup.appendChild(text);
+        });
+      }
+      return prevW !== clamped;
+    }
+
+    function computeIdealCardWidth(nodeEl) {
+      const details = cardDetails[nodeEl.dataset.id];
+      if (!details) return ${minCardWidth};
+      let maxLen = details.name.length + 4;
+      for (const f of details.fields) {
+        maxLen = Math.max(maxLen, f.name.length + (f.type ? f.type.length + 2 : 0) + 2);
+      }
+      for (const m of details.methods) {
+        const pStr = m.parameters.map(p => (p.name ? p.type + " " + p.name : p.type)).join(", ");
+        const rStr = m.returnType ? ": " + m.returnType : "";
+        maxLen = Math.max(maxLen, m.name.length + pStr.length + rStr.length + 4);
+      }
+      return Math.max(${minCardWidth}, Math.min(${maxCardWidth}, Math.ceil(maxLen * 6.7 + 32)));
+    }
+
+    let resizingState = null;
+    for (const handle of svg.querySelectorAll(".resize-handle")) {
+      handle.addEventListener("pointerdown", event => {
+        if (event.button !== 0) return;
+        event.stopPropagation();
+        event.preventDefault();
+        const nodeEl = handle.closest(".node");
+        if (!nodeEl) return;
+        const rect = svg.getBoundingClientRect();
+        const scale = Math.min(rect.width / view.w, rect.height / view.h);
+        resizingState = {
+          pointerId: event.pointerId,
+          nodeEl,
+          startX: event.clientX,
+          startWidth: Number(nodeEl.dataset.w) || ${minCardWidth},
+          scale: scale || 1,
+        };
+        nodeEl.classList.add("resizing");
+        handle.setPointerCapture(event.pointerId);
+      });
+      handle.addEventListener("pointermove", event => {
+        if (!resizingState || event.pointerId !== resizingState.pointerId) return;
+        event.stopPropagation();
+        const dx = (event.clientX - resizingState.startX) / resizingState.scale;
+        applyCardWidth(resizingState.nodeEl, resizingState.startWidth + dx);
+      });
+      const finishResize = event => {
+        if (!resizingState || event.pointerId !== resizingState.pointerId) return;
+        event.stopPropagation();
+        const { nodeEl } = resizingState;
+        nodeEl.classList.remove("resizing");
+        resizingState = null;
+        vscode.postMessage({ type: "setNodeWidth", id: nodeEl.dataset.id, width: Number(nodeEl.dataset.w) });
+      };
+      handle.addEventListener("pointerup", finishResize);
+      handle.addEventListener("pointercancel", finishResize);
+      handle.addEventListener("dblclick", event => {
+        event.stopPropagation();
+        const nodeEl = handle.closest(".node");
+        if (!nodeEl) return;
+        const currentW = Number(nodeEl.dataset.w) || ${minCardWidth};
+        const idealW = computeIdealCardWidth(nodeEl);
+        const targetW = currentW >= idealW - 4 && currentW > ${minCardWidth} ? ${minCardWidth} : idealW;
+        applyCardWidth(nodeEl, targetW);
+        vscode.postMessage({ type: "setNodeWidth", id: nodeEl.dataset.id, width: targetW });
+      });
+    }
+
     let activePointerId;
     let pointerDownTarget = null;
     let dragStartX = 0;
@@ -1146,8 +1338,7 @@ function isPrimitiveJavaType(type: string): boolean {
   return /^(?:boolean|byte|short|int|long|char|float|double|void)(?:\[\])*$/.test(type.trim());
 }
 
-function renderFieldRow(field: JavaType["fields"][number], y: number): string {
-  const maxContentLen = 39;
+function renderFieldRow(field: JavaType["fields"][number], y: number, maxContentLen: number): string {
   const prefix = `${field.name}: `;
   const availableTypeLen = Math.max(8, maxContentLen - prefix.length);
   const displayName = shorten(field.name, maxContentLen - 4);
@@ -1159,8 +1350,7 @@ function renderFieldRow(field: JavaType["fields"][number], y: number): string {
   return `<text class="field" x="14" y="${y}"><tspan class="vis">${escapeHtml(field.visibility)} </tspan><tspan class="field-name">${escapeHtml(displayName)}</tspan>${typePart}</text>`;
 }
 
-function renderMethodRow(method: JavaType["methods"][number], y: number): string {
-  const maxContentLen = 40;
+function renderMethodRow(method: JavaType["methods"][number], y: number, maxContentLen: number): string {
   const paramStr = method.parameters
     .map(p => (p.name ? `${p.type} ${p.name}` : p.type))
     .join(", ");
@@ -1187,9 +1377,9 @@ function renderMethodRow(method: JavaType["methods"][number], y: number): string
   const shownParams = compactParams.length > availableParams ? shorten(compactParams, availableParams) : compactParams;
   const retClass = isPrimitiveJavaType(method.returnType) ? "field-primitive" : "field-type";
   const retPart = method.returnType
-    ? `<tspan class="field-sep">: </tspan><tspan class="${retClass}">${escapeHtml(shorten(method.returnType, 14))}</tspan>`
+    ? `<tspan class="field-sep">: </tspan><tspan class="${retClass}">${escapeHtml(shorten(method.returnType, 16))}</tspan>`
     : "";
-  return `<text class="field" x="14" y="${y}"><tspan class="vis">${escapeHtml(method.visibility)} </tspan><tspan class="method-name">${escapeHtml(shorten(method.name, 22))}</tspan><tspan class="field-sep">(</tspan><tspan class="field-type">${escapeHtml(shownParams)}</tspan><tspan class="field-sep">)</tspan>${retPart}</text>`;
+  return `<text class="field" x="14" y="${y}"><tspan class="vis">${escapeHtml(method.visibility)} </tspan><tspan class="method-name">${escapeHtml(shorten(method.name, Math.max(18, maxContentLen - 16)))}</tspan><tspan class="field-sep">(</tspan><tspan class="field-type">${escapeHtml(shownParams)}</tspan><tspan class="field-sep">)</tspan>${retPart}</text>`;
 }
 
 function buildSmoothPath(points: Array<{ x: number; y: number }>): string {
@@ -1274,6 +1464,19 @@ function isOpenFileMessage(
     && message.type === "openFile"
     && "sourcePath" in message
     && typeof message.sourcePath === "string";
+}
+
+function isSetNodeWidthMessage(
+  message: unknown,
+): message is { type: "setNodeWidth"; id: string; width: number } {
+  return typeof message === "object"
+    && message !== null
+    && "type" in message
+    && message.type === "setNodeWidth"
+    && "id" in message
+    && typeof message.id === "string"
+    && "width" in message
+    && typeof message.width === "number";
 }
 
 function nextLayoutDirection(direction: LayoutDirection): LayoutDirection {

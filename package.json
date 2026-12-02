@@ -2,7 +2,7 @@
   "name": "java-graph",
   "displayName": "Java Graph",
   "description": "Explore Java class and interface relationships as UML diagrams.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": "houssam-ouatmani",
   "license": "MIT",
   "icon": "images/icon.png",
