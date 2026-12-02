@@ -228,6 +228,7 @@ async function showDiagram(scope: DiagramScope): Promise<void> {
       };
       let direction: LayoutDirection = "BT";
       const nodeWidths = new Map<string, number>();
+      const expandedNodes = new Set<string>();
 
       const panel = vscode.window.createWebviewPanel(
         "javaGraph.diagram",
@@ -248,6 +249,7 @@ async function showDiagram(scope: DiagramScope): Promise<void> {
           allPackages,
           options,
           nodeWidths,
+          expandedNodes,
           skippedFiles,
           scope.scopeLabel,
           direction,
@@ -320,6 +322,15 @@ async function showDiagram(scope: DiagramScope): Promise<void> {
         if (isSetNodeWidthMessage(message)) {
           const clamped = Math.max(minCardWidth, Math.min(maxCardWidth, Math.round(message.width)));
           nodeWidths.set(message.id, clamped);
+          return;
+        }
+        if (isToggleExpandMembersMessage(message)) {
+          if (expandedNodes.has(message.id)) {
+            expandedNodes.delete(message.id);
+          } else {
+            expandedNodes.add(message.id);
+          }
+          render();
         }
       });
 
@@ -376,6 +387,7 @@ function renderDiagramHtml(
   allPackages: string[],
   options: DiagramFilterOptions,
   nodeWidths: Map<string, number>,
+  expandedNodes: Set<string>,
   failedFiles: number,
   scopeLabel: string,
   direction: LayoutDirection,
@@ -401,11 +413,16 @@ function renderDiagramHtml(
   }
 
   for (const type of types) {
-    const shownFields = Math.min(type.fields.length, maxVisibleFields);
-    const fieldRowsCount = shownFields + (type.fields.length > maxVisibleFields ? 1 : 0);
+    const isExpandedMembers = expandedNodes.has(type.id);
+    const fieldLimit = isExpandedMembers ? type.fields.length : maxVisibleFields;
+    const shownFields = Math.min(type.fields.length, fieldLimit);
+    const hasFieldToggle = type.fields.length > maxVisibleFields;
+    const fieldRowsCount = shownFields + (hasFieldToggle ? 1 : 0);
     const visibleMethods = options.showMethods ? type.methods : [];
-    const shownMethods = Math.min(visibleMethods.length, maxVisibleMethods);
-    const methodRowsCount = shownMethods + (visibleMethods.length > maxVisibleMethods ? 1 : 0);
+    const methodLimit = isExpandedMembers ? visibleMethods.length : maxVisibleMethods;
+    const shownMethods = Math.min(visibleMethods.length, methodLimit);
+    const hasMethodToggle = visibleMethods.length > maxVisibleMethods;
+    const methodRowsCount = shownMethods + (hasMethodToggle ? 1 : 0);
     const fieldsBottom = fieldRowsCount > 0 ? 66 + fieldRowsCount * 22 + 6 : 58;
     const height = methodRowsCount > 0
       ? fieldsBottom + 8 + methodRowsCount * 22 + 8
@@ -469,25 +486,32 @@ function renderDiagramHtml(
     const x = node.x - node.width / 2;
     const y = node.y - node.height / 2;
     const maxChars = Math.max(38, Math.floor((node.width - 28) / 6.7));
-    const fields = type.fields.slice(0, maxVisibleFields);
-    const hasMoreFields = type.fields.length > maxVisibleFields;
-    const fieldRowsCount = fields.length + (hasMoreFields ? 1 : 0);
+    const isExpandedMembers = expandedNodes.has(type.id);
+    const fieldLimit = isExpandedMembers ? type.fields.length : maxVisibleFields;
+    const fields = type.fields.slice(0, fieldLimit);
+    const hasFieldToggle = type.fields.length > maxVisibleFields;
+    const fieldRowsCount = fields.length + (hasFieldToggle ? 1 : 0);
     const fieldRows = fields.map((field, index) => renderFieldRow(field, 76 + index * 22, maxChars)).join("");
-    const extraFields = hasMoreFields
-      ? `<text class="field more-fields" x="14" y="${76 + maxVisibleFields * 22}">... ${type.fields.length - maxVisibleFields} more</text>`
+    const extraFields = hasFieldToggle
+      ? isExpandedMembers
+        ? `<text class="field more-fields toggle-members" data-id="${escapeHtml(type.id)}" x="14" y="${76 + fields.length * 22}">▲ Show less<title>Click to collapse fields &amp; methods</title></text>`
+        : `<text class="field more-fields toggle-members" data-id="${escapeHtml(type.id)}" x="14" y="${76 + fields.length * 22}">▾ Show ${type.fields.length - fields.length} more...<title>Click to show all fields &amp; methods</title></text>`
       : "";
 
     const visibleMethods = options.showMethods ? type.methods : [];
-    const methods = visibleMethods.slice(0, maxVisibleMethods);
-    const hasMoreMethods = visibleMethods.length > maxVisibleMethods;
+    const methodLimit = isExpandedMembers ? visibleMethods.length : maxVisibleMethods;
+    const methods = visibleMethods.slice(0, methodLimit);
+    const hasMethodToggle = visibleMethods.length > maxVisibleMethods;
     const fieldsBottom = fieldRowsCount > 0 ? 66 + fieldRowsCount * 22 + 6 : 58;
     const methodDivider = methods.length > 0 && fieldRowsCount > 0
       ? `<line class="method-divider" x1="0" y1="${fieldsBottom}" x2="${node.width}" y2="${fieldsBottom}"/>`
       : "";
     const methodsStartY = fieldsBottom + 18;
     const methodRows = methods.map((method, index) => renderMethodRow(method, methodsStartY + index * 22, maxChars)).join("");
-    const extraMethods = hasMoreMethods
-      ? `<text class="field more-fields" x="14" y="${methodsStartY + maxVisibleMethods * 22}">... ${visibleMethods.length - maxVisibleMethods} more</text>`
+    const extraMethods = hasMethodToggle
+      ? isExpandedMembers
+        ? `<text class="field more-fields toggle-members" data-id="${escapeHtml(type.id)}" x="14" y="${methodsStartY + methods.length * 22}">▲ Show less<title>Click to collapse fields &amp; methods</title></text>`
+        : `<text class="field more-fields toggle-members" data-id="${escapeHtml(type.id)}" x="14" y="${methodsStartY + methods.length * 22}">▾ Show ${visibleMethods.length - methods.length} more...<title>Click to show all fields &amp; methods</title></text>`
       : "";
 
     const hasTruncated = type.name.length > Math.max(36, maxChars - 2)
@@ -501,14 +525,18 @@ function renderDiagramHtml(
   }).join("");
 
   const cardDetailsJson = JSON.stringify(
-    Object.fromEntries(types.map(type => [
-      type.id,
-      {
-        name: type.name,
-        fields: type.fields.slice(0, maxVisibleFields),
-        methods: (options.showMethods ? type.methods : []).slice(0, maxVisibleMethods),
-      },
-    ])),
+    Object.fromEntries(types.map(type => {
+      const isExpandedMembers = expandedNodes.has(type.id);
+      const visibleMethods = options.showMethods ? type.methods : [];
+      return [
+        type.id,
+        {
+          name: type.name,
+          fields: isExpandedMembers ? type.fields : type.fields.slice(0, maxVisibleFields),
+          methods: isExpandedMembers ? visibleMethods : visibleMethods.slice(0, maxVisibleMethods),
+        },
+      ];
+    })),
   ).replace(/</g, "\\u003c");
 
   const emptyState = types.length === 0
@@ -640,6 +668,8 @@ function renderDiagramHtml(
     .node .field .field-primitive { fill: var(--vscode-symbolIcon-keywordForeground, var(--vscode-textLink-foreground)); }
     .node .field .method-name { fill: var(--vscode-symbolIcon-methodForeground, var(--vscode-symbolIcon-functionForeground, var(--vscode-charts-yellow, var(--vscode-foreground)))); }
     .node .more-fields { fill: var(--vscode-descriptionForeground); }
+    .node .toggle-members { fill: var(--vscode-textLink-foreground, var(--vscode-descriptionForeground)); cursor: pointer; font-weight: 500; }
+    .node .toggle-members:hover { text-decoration: underline; }
     .node line { stroke: var(--vscode-panel-border); }
     .edge { transition: opacity 0.12s ease; }
     .edge path { fill: none; stroke: var(--vscode-descriptionForeground); stroke-width: 1.5; transition: stroke 0.12s ease, stroke-width 0.12s ease; }
@@ -1295,6 +1325,18 @@ function renderDiagramHtml(
       });
     }
 
+    for (const toggleEl of svg.querySelectorAll(".toggle-members")) {
+      toggleEl.addEventListener("pointerdown", event => {
+        event.stopPropagation();
+      });
+      toggleEl.addEventListener("click", event => {
+        event.stopPropagation();
+        if (toggleEl.dataset.id) {
+          vscode.postMessage({ type: "toggleExpandMembers", id: toggleEl.dataset.id });
+        }
+      });
+    }
+
     let activePointerId;
     let pointerDownTarget = null;
     let dragStartX = 0;
@@ -1519,6 +1561,17 @@ function isSetNodeWidthMessage(
     && typeof message.id === "string"
     && "width" in message
     && typeof message.width === "number";
+}
+
+function isToggleExpandMembersMessage(
+  message: unknown,
+): message is { type: "toggleExpandMembers"; id: string } {
+  return typeof message === "object"
+    && message !== null
+    && "type" in message
+    && message.type === "toggleExpandMembers"
+    && "id" in message
+    && typeof message.id === "string";
 }
 
 function nextLayoutDirection(direction: LayoutDirection): LayoutDirection {
